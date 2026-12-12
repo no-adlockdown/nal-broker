@@ -1,0 +1,57 @@
+[package]
+name = "win-broker"
+version.workspace = true
+license.workspace = true
+edition = "2021"
+
+[dependencies]
+anyhow.workspace = true
+common-crypto.workspace = true
+common-policy.workspace = true
+common-proto.workspace = true
+ed25519-dalek = "2"
+hex.workspace = true
+prost.workspace = true
+serde.workspace = true
+sha2 = "0.10"
+uuid.workspace = true
+win-common.workspace = true
+
+[dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+win-ipc.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json.workspace = true
+sha1 = "0.10"
+pelite = "0.10"
+tokio.workspace = true
+win-ipc.workspace = true
+win-acl = { git = "https://github.com/no-adlockdown/nal-winbase.git", tag = "v0.3.0" }
+getrandom = "0.3"
+windows-service = "0.8"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Environment",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[[bin]]
+name = "nal-broker"
+path = "src/main.rs"

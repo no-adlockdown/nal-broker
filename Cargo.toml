@@ -1,0 +1,21 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.dependencies]
+common-proto = {git = "https://github.com/no-adlockdown/nal-common.git", tag = "v0.3.0"}
+common-policy = {git = "https://github.com/no-adlockdown/nal-common.git", tag = "v0.3.0"}
+common-crypto = {git = "https://github.com/no-adlockdown/nal-common.git", tag = "v0.3.0"}
+win-common = { git = "https://github.com/no-adlockdown/nal-winbase.git", tag = "v0.3.0" }
+win-ipc = { git = "https://github.com/no-adlockdown/nal-winbase.git", tag = "v0.3.0" }
+anyhow = "1"
+hex = "0.4"
+prost = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[workspace.package]
+version = "0.3.0"
+license = "MIT OR Apache-2.0"
