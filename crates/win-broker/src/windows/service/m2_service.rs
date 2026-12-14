@@ -698,8 +698,9 @@ impl App {
             .logon_sid()
             .context("caller logon SID missing")?;
         let mut statement = ledger.db.prepare(
-            "SELECT a.id,a.kind,a.path,a.state,a.note,a.grant_id,g.exp,g.remaining,a.request
+            "SELECT a.id,a.kind,a.path,a.state,a.note,a.grant_id,g.exp,g.remaining,a.request,l.completed,l.pid
              FROM approval a LEFT JOIN grant_use g ON a.grant_id=g.id AND g.revoked=0
+             LEFT JOIN grant_last_launch l ON l.grant_id=a.grant_id
              WHERE a.sid=?1 AND a.session=?2 AND a.logon_sid=?3 ORDER BY a.submitted DESC,a.id LIMIT 100"
         )?;
         let mut rows = statement.query(params![
@@ -725,7 +726,11 @@ impl App {
                 } else {
                     state
                 },
-                decision_note: row.get(4)?,
+                decision_note: format!(
+                    "{}\r\n{}",
+                    row.get::<_, String>(4)?,
+                    crate::m2::receipts::launch_note(row.get(9)?, row.get(10)?)
+                ),
                 grant_id: row.get(5)?,
                 expires_at: exp,
                 remaining_uses: remaining.unwrap_or_default(),

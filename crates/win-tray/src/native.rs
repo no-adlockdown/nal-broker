@@ -27,7 +27,9 @@ use windows_sys::{
             Ole::CF_UNICODETEXT,
         },
         UI::{
-            HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::EnableWindow, Shell::*,
+            HiDpi::GetDpiForSystem,
+            Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+            Shell::*,
             WindowsAndMessaging::*,
         },
     },
@@ -88,9 +90,21 @@ pub fn run() -> Result<()> {
             } else {
                 RequestOperation::Drop
             };
-            let reply = call(operation, client::absolute(OsStr::new(path))?)?;
+            let path = client::absolute(OsStr::new(path))?;
+            let scope = if cmd == "--gui-elevate" {
+                "권한 상승"
+            } else {
+                "제한된 권한"
+            };
+            if !confirm(&format!("{scope}으로 실행을 요청할까요?\r\n{path}")) {
+                return Ok(());
+            }
+            let reply = call(operation, path)?;
             message(
-                &format!("실행했습니다. PID {}", reply.pid.context("실행 PID 없음")?),
+                &format!(
+                    "시작을 확인했습니다. PID {} · 종료 결과는 프로그램에서 확인하세요.",
+                    reply.pid.context("실행 PID 없음")?
+                ),
                 false,
             );
             Ok(())
@@ -121,6 +135,17 @@ pub fn run() -> Result<()> {
             ))
         }
         _ => bail!("지원하지 않는 NAL 실행 옵션입니다"),
+    }
+}
+
+fn confirm(text: &str) -> bool {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(text).as_ptr(),
+            w!("NAL · 대상과 권한 확인"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        ) == IDYES
     }
 }
 
@@ -169,11 +194,11 @@ fn argument_text(args: &[String]) -> String {
 
 fn evidence_text(e: &FileEvidence) -> String {
     let mut text = format!(
-        "{}\r\n\r\nSHA-256\r\n{}\r\n\r\nCI SHA-256\r\n{}\r\n\r\n서명 상태  {} ({}, 0x{:08X})\r\n서명자  {}\r\n게시자  {}\r\n인증서 SHA-256  {}\r\n제조사  {}\r\n제품  {}\r\n버전  {}\r\nMOTW  {}",
-        e.final_path, hex::encode(&e.file_sha256), shown(&hex::encode(&e.authenticode_sha256)),
+        "대상  {}\r\n제조사  {}\r\n\r\nSHA-256\r\n{}\r\n\r\nCI SHA-256\r\n{}\r\n\r\n서명 상태  {} ({}, 0x{:08X})\r\n서명자  {}\r\n게시자  {}\r\n인증서 SHA-256  {}\r\n제품  {}\r\n버전  {}\r\nMOTW  {}",
+        e.final_path,shown(&e.company_name), hex::encode(&e.file_sha256), shown(&hex::encode(&e.authenticode_sha256)),
         if e.signature_trusted { "유효" } else { "신뢰 확인 불가" }, shown(&e.signature_source),
         e.wintrust_status as u32, shown(&e.signer_cn), shown(&e.publisher_dn),
-        shown(&hex::encode(&e.leaf_cert_sha256)), shown(&e.company_name), shown(&e.product_name),
+        shown(&hex::encode(&e.leaf_cert_sha256)), shown(&e.product_name),
         shown(&e.file_version), e.motw_zone.map_or_else(|| "정보 없음".into(), |v| v.to_string())
     );
     if e.msi_has_custom_actions {
@@ -207,6 +232,7 @@ struct Form {
     coverage: HWND,
     list: HWND,
     submit: HWND,
+    busy: super::Submission,
     scale: i32,
 }
 
@@ -225,6 +251,7 @@ impl Form {
             coverage: null_mut(),
             list: null_mut(),
             submit: null_mut(),
+            busy: Default::default(),
             scale: dpi(),
         }
     }
@@ -455,10 +482,10 @@ impl Form {
 
     fn select_approval(&self) {
         let item = self.approval();
-        let details = item.map_or_else(|| "조회할 요청을 선택하세요.".into(), |a| format!(
-            "{}\r\n\r\n{}\r\n{}\r\n템플릿  {}\r\n만료 (UTC 초)  {}\r\n남은 실행 횟수  {}\r\n\r\n승인 인자\r\n{}",
-            a.target_path, state_name(&a.state), a.decision_note, a.template_id.as_deref().unwrap_or("-"),
-            a.expires_at.map_or_else(|| "-".into(), |time| time.to_string()), a.remaining_uses, argument_text(&a.approved_args)
+        let details = item.map_or_else(|| self.detail.clone(), |a| format!(
+            "지원번호  {}\r\n{}\r\n{} · {}\r\n{}\r\n템플릿  {}\r\n만료까지  {}\r\n남은 실행 횟수  {}\r\n\r\n승인 인자\r\n{}",
+            a.request_id,a.target_path, state_name(&a.state), next_step(&a.state),a.decision_note, a.template_id.as_deref().unwrap_or("-"),
+            a.expires_at.map_or_else(|| "-".into(), |time| format!("약 {}초 (PC 시계 기준)",time.saturating_sub(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64).max(0))), a.remaining_uses, argument_text(&a.approved_args)
         ));
         unsafe {
             SetWindowTextW(self.output, wide(&details).as_ptr());
@@ -466,7 +493,7 @@ impl Form {
         }
     }
 
-    fn submit(&self) -> Result<()> {
+    fn submit(&self) -> Result<bool> {
         match &self.kind {
             FormKind::Consent {
                 nonce,
@@ -501,7 +528,23 @@ impl Form {
                     },
                     ..Default::default()
                 });
-                submit_request(&request)?;
+                return self.submit_request(
+                    &request,
+                    &format!(
+                        "{} · {} · {}",
+                        if rights == 0 { "읽기" } else { "수정" },
+                        if recursive {
+                            "하위 포함"
+                        } else {
+                            "폴더만"
+                        },
+                        if request.approval.as_ref().unwrap().coverage == "strict" {
+                            "전체 확인"
+                        } else {
+                            "일부 항목 제외 허용"
+                        }
+                    ),
+                );
             }
             FormKind::File(evidence) => {
                 let mut request = client::request(
@@ -541,24 +584,38 @@ impl Form {
                     ),
                     ..Default::default()
                 });
-                submit_request(&request)?;
+                return self.submit_request(
+                    &request,
+                    &format!(
+                        "{} · 제조사 {}\r\n인자 {}",
+                        self.text(self.preset),
+                        shown(&evidence.company_name),
+                        argument_text(&request.args)
+                    ),
+                );
             }
             FormKind::Approvals(_) => {
                 let grant = self
                     .approval()
                     .filter(|grant| runnable_grant(grant))
                     .context("실행 가능한 승인을 선택하세요")?;
+                if !confirm(&format!(
+                    "승인된 실행 횟수를 사용합니다. 계속할까요?\r\n{}\r\n인자 {}\r\n지원번호 {}",
+                    grant.target_path,
+                    argument_text(&grant.approved_args),
+                    grant.request_id
+                )) {
+                    return Ok(false);
+                }
                 let mut request =
                     client::request(RequestOperation::RunGrant, grant.target_path.clone());
                 request.args.clone_from(&grant.approved_args);
                 request.grant_id.clone_from(&grant.grant_id);
-                let pid = client::call(&request, NORMAL_TIMEOUT)?
-                    .pid
-                    .context("실행 PID 없음")?;
-                message(&format!("승인된 프로그램을 실행했습니다. PID {pid}"), false);
+                let pid = submit_exchange(&request)?.pid.context("실행 PID 없음")?;
+                message(&format!("시작 확인 · PID {pid}\r\n지원번호 {} · 종료 결과는 프로그램에서 확인하세요.",grant.request_id), false);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn cancel(&self) {
@@ -583,20 +640,47 @@ impl Form {
         let got = unsafe { GetWindowTextW(control, text.as_mut_ptr(), text.len() as i32) };
         String::from_utf16_lossy(&text[..got as usize])
     }
-}
 
-fn submit_request(request: &wire::v2::BrokerRequest) -> Result<()> {
-    let reply = client::call(request, NORMAL_TIMEOUT)?;
-    message(
+    fn submit_request(&self, request: &wire::v2::BrokerRequest, scope: &str) -> Result<bool> {
+        let a = request.approval.as_ref().context("신청 정보가 없습니다.")?;
+        ensure!(
+            !a.reason.trim().is_empty(),
+            "필요한 업무와 사유를 입력하세요."
+        );
+        let duration = if a.requested_duration_seconds == 0 {
+            "정책 기본값".into()
+        } else {
+            format!("{}초", a.requested_duration_seconds)
+        };
+        if !confirm(&format!(
+            "다음 내용으로 결재를 요청할까요?\r\n{}\r\n{scope}\r\n기간 {duration}\r\n사유 {}",
+            request.path, a.reason
+        )) {
+            return Ok(false);
+        }
+
+        let reply = submit_exchange(request)?;
+        message(
         &format!(
-            "결재 요청을 접수했습니다.\r\n{}",
+            "이 PC에 접수했습니다. 서버 전송과 승인은 트레이의 내 결재 요청에서 확인하세요.\r\n지원번호 {}",
             reply.approval_ticket_id.context("접수 번호 없음")?
         ),
         false,
     );
-    Ok(())
+        Ok(true)
+    }
 }
-
+fn submit_exchange(request: &wire::v2::BrokerRequest) -> Result<wire::v2::BrokerResponse> {
+    let reply = client::exchange(request, NORMAL_TIMEOUT).context(
+        "처리 결과를 확인하지 못했습니다. 다시 시도하기 전에 내 결재 요청을 확인하세요.",
+    )?;
+    ensure!(
+        reply.action != wire::ResponseAction::Deny as i32,
+        "브로커가 거부했습니다. {}",
+        reply.reason
+    );
+    Ok(reply)
+}
 fn send_consent(nonce: &[u8], digest: &str, approved: bool, justification: String) -> Result<()> {
     let mut request = client::request(RequestOperation::ConsentReply, digest.into());
     request.consent = Some(ConsentSubmission {
@@ -608,6 +692,19 @@ fn send_consent(nonce: &[u8], digest: &str, approved: bool, justification: Strin
     Ok(())
 }
 
+fn next_step(state: &str) -> &'static str {
+    match state {
+        "queued_offline" => "연결되면 자동 전송됩니다. 중복 신청하지 마세요.",
+        "pending" => "담당자가 검토 중입니다. 잠시 후 내 결재 요청을 다시 여세요.",
+        "approved_grant" => "대상과 인자를 확인하고 아래 실행 버튼을 누르세요.",
+        "published" => "이 PC에서 적용을 확인할 때까지 기다리세요.",
+        "rejected" => "아래 사유를 확인하고 필요한 범위로 다시 신청하세요.",
+        "expired" => "필요한 경우 새로 신청하세요.",
+        "consumed" => "남은 횟수가 없습니다. 아래 결과를 확인하세요.",
+        "applied" => "적용이 확인되었습니다.",
+        _ => "지원번호를 관리자에게 알려 상태를 확인하세요.",
+    }
+}
 fn state_name(state: &str) -> &str {
     match state {
         "queued_offline" => "전송 대기",
@@ -630,13 +727,19 @@ fn approvals() -> Result<()> {
     let state = call(RequestOperation::QueryUserState, String::new())?
         .tray_state
         .context("결재 상태 없음")?;
-    let detail = if state.my_approvals.is_empty() {
+    let detail = if !state.server_online {
+        "서버 연결 끊김 · 아래는 마지막 저장 상태입니다. 연결 후 다시 여세요."
+    } else if state.my_approvals.is_empty() {
         "접수된 결재 요청이 없습니다."
     } else {
         "조회할 요청을 선택하세요."
     };
     form(Form::new(
-        "내 결재 요청 현황",
+        if state.server_online {
+            "내 결재 요청 현황"
+        } else {
+            "내 결재 요청 · 오프라인 (저장된 상태)"
+        },
         detail.into(),
         FormKind::Approvals(state.my_approvals),
     ))
@@ -659,6 +762,54 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
             return 0;
         }
     }
+    if message_id == WM_GETMINMAXINFO && !state.is_null() {
+        let sizing = unsafe { &mut *(l as *mut MINMAXINFO) };
+        let form = unsafe { &*state };
+        let mut bounds = windows_sys::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 684 * form.scale / 96,
+            bottom: form.height() * form.scale / 96,
+        };
+        unsafe {
+            AdjustWindowRectEx(&mut bounds, FORM_STYLE, 0, WS_EX_CONTROLPARENT);
+        }
+        sizing.ptMinTrackSize = POINT {
+            x: bounds.right - bounds.left,
+            y: bounds.bottom - bounds.top,
+        };
+        sizing.ptMaxTrackSize.y = sizing.ptMinTrackSize.y;
+        return 0;
+    }
+    if message_id == WM_SIZE && w != SIZE_MINIMIZED as usize && !state.is_null() {
+        let form = unsafe { &*state };
+        for control in [form.output, form.list, form.reason, form.args] {
+            if control.is_null() {
+                continue;
+            }
+            unsafe {
+                let mut rect = windows_sys::Win32::Foundation::RECT::default();
+
+                if GetWindowRect(control, &mut rect) != 0 {
+                    let inset = if control == form.args || control == form.reason {
+                        164
+                    } else {
+                        24
+                    };
+                    SetWindowPos(
+                        control,
+                        null_mut(),
+                        0,
+                        0,
+                        ((l as i32) & 65535) - inset * form.scale / 96,
+                        rect.bottom - rect.top,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        return 0;
+    }
     let command = w as u16;
     if message_id == WM_COMMAND && !matches!(command, SUBMIT | 1 | CANCEL | 2 | COPY | LIST) {
         return 0;
@@ -667,15 +818,41 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
         let Some(form) = (unsafe { state.as_ref() }) else {
             return unsafe { DefWindowProcW(window, message_id, w, l) };
         };
+        if form.busy.0.get() && message_id != WM_DESTROY {
+            return 0;
+        }
         match message_id {
             WM_COMMAND => {
                 match w as u16 {
-                    SUBMIT | 1 => match form.submit() {
-                        Ok(()) => {
-                            unsafe { DestroyWindow(window) };
+                    SUBMIT | 1 => {
+                        let result = form.busy.run(|| {
+                            unsafe {
+                                EnableWindow(form.submit, 0);
+                            }
+                            form.submit()
+                        });
+                        match result {
+                            Some(Ok(true)) => unsafe {
+                                DestroyWindow(window);
+                            },
+                            Some(other) => {
+                                if let Err(error) = other {
+                                    message(&format!("{error:#}"), true);
+                                }
+                                if form.list.is_null() {
+                                    unsafe {
+                                        EnableWindow(form.submit, 1);
+                                    }
+                                } else {
+                                    form.select_approval();
+                                }
+                                unsafe {
+                                    SetFocus(form.submit);
+                                }
+                            }
+                            None => {}
                         }
-                        Err(error) => message(&format!("{error:#}"), true),
-                    },
+                    }
                     CANCEL | 2 => {
                         form.cancel();
                         unsafe { DestroyWindow(window) };
@@ -705,20 +882,26 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
     unsafe { DefWindowProcW(window, message_id, w, l) }
 }
 
+const FORM_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
+impl Form {
+    fn height(&self) -> i32 {
+        match self.kind {
+            FormKind::File(_) => 445,
+            FormKind::Folder(_) => 315,
+            FormKind::Consent { .. } => 355,
+            FormKind::Approvals(_) => 485,
+        }
+    }
+}
 fn form(mut form: Form) -> Result<()> {
-    let height = match form.kind {
-        FormKind::File(_) => 445,
-        FormKind::Folder(_) => 315,
-        FormKind::Consent { .. } => 355,
-        FormKind::Approvals(_) => 485,
-    };
+    let height = form.height();
     let mut bounds = windows_sys::Win32::Foundation::RECT {
         left: 0,
         top: 0,
         right: 684 * form.scale / 96,
         bottom: height * form.scale / 96,
     };
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    let style = FORM_STYLE;
     unsafe { AdjustWindowRectEx(&mut bounds, style, 0, WS_EX_CONTROLPARENT) };
     let window = create_window(
         w!("NalForm"),
@@ -732,6 +915,11 @@ fn form(mut form: Form) -> Result<()> {
     unsafe {
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
+        SetFocus(if form.list.is_null() {
+            form.output
+        } else {
+            form.list
+        });
     }
     message_loop(window);
     Ok(())

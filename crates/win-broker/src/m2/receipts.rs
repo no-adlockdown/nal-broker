@@ -205,3 +205,26 @@ mod tests {
         Ok(())
     }
 }
+
+/// An interrupted debit can survive with no verified launch result.
+pub(crate) fn launch_note(completed: Option<bool>, pid: Option<u32>) -> String {
+    match (completed, pid) {
+        (Some(true), Some(pid)) => {
+            format!("프로세스 시작 확인 (PID {pid}) · 종료 결과는 알 수 없습니다.")
+        }
+        (Some(true), None) => {
+            "시작 실패 · 권한이 소진될 수 있습니다. 지원번호로 문의하세요.".into()
+        }
+        (Some(false), _) => {
+            "실행 시도 · 결과 미확인. 다시 실행하기 전에 지원번호로 문의하세요.".into()
+        }
+        _ => "실행 정보 없음".into(),
+    }
+}
+#[test]
+fn launch_requires_a_completed_receipt() {
+    assert!(launch_note(None, None).contains("정보 없음"));
+    assert!(launch_note(Some(false), Some(42)).contains("미확인"));
+    assert!(launch_note(Some(true), None).contains("실패"));
+    assert!(launch_note(Some(true), Some(42)).contains("PID 42"));
+}
