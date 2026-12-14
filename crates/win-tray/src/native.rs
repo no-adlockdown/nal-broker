@@ -232,7 +232,7 @@ struct Form {
     coverage: HWND,
     list: HWND,
     submit: HWND,
-    busy: std::cell::Cell<bool>,
+    busy: super::Submission,
     scale: i32,
 }
 
@@ -251,7 +251,7 @@ impl Form {
             coverage: null_mut(),
             list: null_mut(),
             submit: null_mut(),
-            busy: std::cell::Cell::new(false),
+            busy: Default::default(),
             scale: dpi(),
         }
     }
@@ -493,7 +493,7 @@ impl Form {
         }
     }
 
-    fn submit(&self) -> Result<()> {
+    fn submit(&self) -> Result<bool> {
         match &self.kind {
             FormKind::Consent {
                 nonce,
@@ -528,7 +528,7 @@ impl Form {
                     },
                     ..Default::default()
                 });
-                self.submit_request(
+                return self.submit_request(
                     &request,
                     &format!(
                         "{} · {} · {}",
@@ -544,7 +544,7 @@ impl Form {
                             "일부 항목 제외 허용"
                         }
                     ),
-                )?;
+                );
             }
             FormKind::File(evidence) => {
                 let mut request = client::request(
@@ -584,7 +584,7 @@ impl Form {
                     ),
                     ..Default::default()
                 });
-                self.submit_request(
+                return self.submit_request(
                     &request,
                     &format!(
                         "{} · 제조사 {}\r\n인자 {}",
@@ -592,25 +592,30 @@ impl Form {
                         shown(&evidence.company_name),
                         argument_text(&request.args)
                     ),
-                )?;
+                );
             }
             FormKind::Approvals(_) => {
                 let grant = self
                     .approval()
                     .filter(|grant| runnable_grant(grant))
                     .context("실행 가능한 승인을 선택하세요")?;
-                ensure!(confirm(&format!("승인된 실행 횟수를 사용합니다. 계속할까요?\r\n{}\r\n인자 {}\r\n지원번호 {}",grant.target_path,argument_text(&grant.approved_args),grant.request_id)),"실행을 취소했습니다.");
+                if !confirm(&format!(
+                    "승인된 실행 횟수를 사용합니다. 계속할까요?\r\n{}\r\n인자 {}\r\n지원번호 {}",
+                    grant.target_path,
+                    argument_text(&grant.approved_args),
+                    grant.request_id
+                )) {
+                    return Ok(false);
+                }
                 let mut request =
                     client::request(RequestOperation::RunGrant, grant.target_path.clone());
                 request.args.clone_from(&grant.approved_args);
                 request.grant_id.clone_from(&grant.grant_id);
-                let pid = client::call(&request, NORMAL_TIMEOUT)?
-                    .pid
-                    .context("실행 PID 없음")?;
+                let pid = submit_exchange(&request)?.pid.context("실행 PID 없음")?;
                 message(&format!("시작 확인 · PID {pid}\r\n지원번호 {} · 종료 결과는 프로그램에서 확인하세요.",grant.request_id), false);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn cancel(&self) {
@@ -636,7 +641,7 @@ impl Form {
         String::from_utf16_lossy(&text[..got as usize])
     }
 
-    fn submit_request(&self, request: &wire::v2::BrokerRequest, scope: &str) -> Result<()> {
+    fn submit_request(&self, request: &wire::v2::BrokerRequest, scope: &str) -> Result<bool> {
         let a = request.approval.as_ref().context("신청 정보가 없습니다.")?;
         ensure!(
             !a.reason.trim().is_empty(),
@@ -647,15 +652,14 @@ impl Form {
         } else {
             format!("{}초", a.requested_duration_seconds)
         };
-        ensure!(
-            confirm(&format!(
-                "다음 내용으로 결재를 요청할까요?\r\n{}\r\n{scope}\r\n기간 {duration}\r\n사유 {}",
-                request.path, a.reason
-            )),
-            "제출을 취소했습니다."
-        );
+        if !confirm(&format!(
+            "다음 내용으로 결재를 요청할까요?\r\n{}\r\n{scope}\r\n기간 {duration}\r\n사유 {}",
+            request.path, a.reason
+        )) {
+            return Ok(false);
+        }
 
-        let reply = client::call(request, NORMAL_TIMEOUT)?;
+        let reply = submit_exchange(request)?;
         message(
         &format!(
             "이 PC에 접수했습니다. 서버 전송과 승인은 트레이의 내 결재 요청에서 확인하세요.\r\n지원번호 {}",
@@ -663,8 +667,19 @@ impl Form {
         ),
         false,
     );
-        Ok(())
+        Ok(true)
     }
+}
+fn submit_exchange(request: &wire::v2::BrokerRequest) -> Result<wire::v2::BrokerResponse> {
+    let reply = client::exchange(request, NORMAL_TIMEOUT).context(
+        "처리 결과를 확인하지 못했습니다. 다시 시도하기 전에 내 결재 요청을 확인하세요.",
+    )?;
+    ensure!(
+        reply.action != wire::ResponseAction::Deny as i32,
+        "브로커가 거부했습니다. {}",
+        reply.reason
+    );
+    Ok(reply)
 }
 fn send_consent(nonce: &[u8], digest: &str, approved: bool, justification: String) -> Result<()> {
     let mut request = client::request(RequestOperation::ConsentReply, digest.into());
@@ -803,25 +818,27 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
         let Some(form) = (unsafe { state.as_ref() }) else {
             return unsafe { DefWindowProcW(window, message_id, w, l) };
         };
-        if form.busy.get() && message_id != WM_DESTROY {
+        if form.busy.0.get() && message_id != WM_DESTROY {
             return 0;
         }
         match message_id {
             WM_COMMAND => {
                 match w as u16 {
                     SUBMIT | 1 => {
-                        if form.busy.replace(true) {
-                            return 0;
-                        }
-                        unsafe {
-                            EnableWindow(form.submit, 0);
-                        }
-                        match form.submit() {
-                            Ok(()) => {
-                                unsafe { DestroyWindow(window) };
+                        let result = form.busy.run(|| {
+                            unsafe {
+                                EnableWindow(form.submit, 0);
                             }
-                            Err(error) => {
-                                message(&format!("{error:#}\r\n전송 결과가 불분명하면 내 결재 요청을 먼저 확인하세요."), true);
+                            form.submit()
+                        });
+                        match result {
+                            Some(Ok(true)) => unsafe {
+                                DestroyWindow(window);
+                            },
+                            Some(other) => {
+                                if let Err(error) = other {
+                                    message(&format!("{error:#}"), true);
+                                }
                                 if form.list.is_null() {
                                     unsafe {
                                         EnableWindow(form.submit, 1);
@@ -829,8 +846,11 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
                                 } else {
                                     form.select_approval();
                                 }
-                                form.busy.set(false);
+                                unsafe {
+                                    SetFocus(form.submit);
+                                }
                             }
+                            None => {}
                         }
                     }
                     CANCEL | 2 => {
