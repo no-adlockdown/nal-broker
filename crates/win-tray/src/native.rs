@@ -1,17 +1,18 @@
+use super::consent::{Action, Consent};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
     ffi::OsStr,
     path::PathBuf,
     ptr::{null, null_mut},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use win_broker::{
     client,
     wire::{
         self,
         v2::{
-            ApprovalKind, ApprovalSubmission, ConsentSubmission, FileEvidence, RequestOperation,
-            UserApprovalSummary, UserTrayState,
+            ApprovalKind, ApprovalSubmission, FileEvidence, RequestOperation, UserApprovalSummary,
+            UserTrayState,
         },
     },
 };
@@ -28,7 +29,10 @@ use windows_sys::{
         },
         UI::{
             HiDpi::GetDpiForSystem,
-            Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+            Input::KeyboardAndMouse::{
+                EnableWindow, GetFocus, GetKeyState, SetFocus, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+                VK_SPACE, VK_TAB,
+            },
             Shell::*,
             WindowsAndMessaging::*,
         },
@@ -42,6 +46,8 @@ const SUBMIT: u16 = 100;
 const COPY: u16 = 101;
 const CANCEL: u16 = 102;
 const LIST: u16 = 103;
+const CONSENT_TIMER: usize = 1;
+const CONSENT_GUIDE: &str = "Enter 또는 Esc는 취소합니다. 승인하려면 승인 버튼을 클릭하거나 Tab으로 이동한 뒤 Space를 누르세요.";
 
 pub fn run() -> Result<()> {
     unsafe {
@@ -227,6 +233,9 @@ struct Form {
     coverage: HWND,
     list: HWND,
     submit: HWND,
+    dismiss: HWND,
+    hint: HWND,
+    consent: Option<Consent>,
     busy: super::Submission,
     scale: i32,
 }
@@ -236,6 +245,7 @@ impl Form {
         Self {
             title,
             detail,
+            consent: matches!(kind, FormKind::Consent { .. }).then(|| Consent::new(Instant::now())),
             kind,
             output: null_mut(),
             reason: null_mut(),
@@ -246,6 +256,8 @@ impl Form {
             coverage: null_mut(),
             list: null_mut(),
             submit: null_mut(),
+            dismiss: null_mut(),
+            hint: null_mut(),
             busy: Default::default(),
             scale: dpi(),
         }
@@ -399,7 +411,15 @@ impl Form {
                     self.reason = self.input(window, "", top, 520);
                     top += 35;
                 }
-                self.action_buttons(window, top, "승인");
+                self.hint = self.add(
+                    window,
+                    w!("STATIC"),
+                    CONSENT_GUIDE,
+                    0,
+                    [12, top, 660, 44],
+                    0,
+                );
+                self.action_buttons(window, top + 48, "승인");
             }
             FormKind::Approvals(_) => {
                 self.action_buttons(window, top, "승인된 항목 실행");
@@ -409,19 +429,24 @@ impl Form {
     }
 
     fn action_buttons(&mut self, window: HWND, top: i32, label: &str) {
+        let (submit_style, cancel_style) = if self.consent.is_some() {
+            (BS_PUSHBUTTON, BS_DEFPUSHBUTTON)
+        } else {
+            (BS_DEFPUSHBUTTON, BS_PUSHBUTTON)
+        };
         self.submit = self.add(
             window,
             w!("BUTTON"),
             label,
-            WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            WS_TABSTOP | submit_style as u32,
             [405, top, 160, 30],
             SUBMIT,
         );
-        self.add(
+        self.dismiss = self.add(
             window,
             w!("BUTTON"),
             "닫기 / 취소",
-            WS_TABSTOP,
+            WS_TABSTOP | cancel_style as u32,
             [573, top, 99, 30],
             CANCEL,
         );
@@ -490,18 +515,7 @@ impl Form {
 
     fn submit(&self) -> Result<bool> {
         match &self.kind {
-            FormKind::Consent {
-                nonce,
-                digest,
-                justification,
-            } => {
-                let reason = self.text(self.reason);
-                ensure!(
-                    !justification || !reason.trim().is_empty(),
-                    "상승 사유를 입력하세요"
-                );
-                send_consent(nonce, digest, true, reason)?;
-            }
+            FormKind::Consent { .. } => bail!("동의 창에서 직접 선택하세요."),
             FormKind::Folder(evidence) => {
                 let rights = unsafe { SendMessageW(self.preset, CB_GETCURSEL, 0, 0) };
                 let recursive = unsafe { SendMessageW(self.choice, BM_GETCHECK, 0, 0) } != 1;
@@ -613,9 +627,45 @@ impl Form {
         Ok(true)
     }
 
-    fn cancel(&self) {
-        if let FormKind::Consent { nonce, digest, .. } = &self.kind {
-            let _ = send_consent(nonce, digest, false, String::new());
+    fn respond(&self, window: HWND, approve: bool) {
+        let (
+            Some(consent),
+            FormKind::Consent {
+                nonce,
+                digest,
+                justification,
+            },
+        ) = (&self.consent, &self.kind)
+        else {
+            return;
+        };
+        let reason = if approve {
+            self.text(self.reason)
+        } else {
+            String::new()
+        };
+        match consent.choose(Instant::now(), approve, *justification, &reason) {
+            Action::EditReason => unsafe {
+                SetWindowTextW(self.hint, wide("상승 사유를 1~500자로 입력하세요. Enter는 취소합니다. 승인 버튼을 클릭하거나 선택 후 Space를 누르세요.").as_ptr());
+                SetFocus(self.reason);
+                return;
+            },
+            Action::Send(approved) => {
+                unsafe {
+                    EnableWindow(self.submit, 0);
+                    SetFocus(self.dismiss);
+                }
+                if send_consent(nonce, digest, approved, reason).is_err() && approved {
+                    unsafe {
+                        SetWindowTextW(self.hint, wide("처리 결과를 확인하지 못했습니다. 창을 닫고 실행 상태를 먼저 확인하세요.").as_ptr());
+                    }
+                    return;
+                }
+            }
+            Action::Close => {}
+        }
+        unsafe {
+            DestroyWindow(window);
         }
     }
 
@@ -676,9 +726,15 @@ fn submit_exchange(request: &wire::v2::BrokerRequest) -> Result<wire::v2::Broker
     );
     Ok(reply)
 }
+#[cfg(test)]
+mod consent_tests;
+#[cfg(test)]
+use consent_tests::send_consent;
+
+#[cfg(not(test))]
 fn send_consent(nonce: &[u8], digest: &str, approved: bool, justification: String) -> Result<()> {
     let mut request = client::request(RequestOperation::ConsentReply, digest.into());
-    request.consent = Some(ConsentSubmission {
+    request.consent = Some(wire::v2::ConsentSubmission {
         nonce: nonce.to_vec(),
         approved,
         justification,
@@ -806,6 +862,43 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
         return 0;
     }
     let command = w as u16;
+    if matches!(
+        message_id,
+        DM_GETDEFID | DM_SETDEFID | WM_TIMER | WM_COMMAND | WM_CLOSE
+    ) {
+        if let Some(form) = unsafe { state.as_ref() }.filter(|f| f.consent.is_some()) {
+            match message_id {
+                DM_GETDEFID => return ((DC_HASDEFID << 16) | u32::from(CANCEL)) as LRESULT,
+                DM_SETDEFID => return 0,
+                WM_TIMER if w == CONSENT_TIMER => {
+                    if form
+                        .consent
+                        .as_ref()
+                        .is_some_and(|c| Instant::now() >= c.deadline)
+                    {
+                        unsafe {
+                            DestroyWindow(window);
+                        }
+                    }
+                    return 0;
+                }
+                WM_CLOSE | WM_COMMAND => {
+                    if message_id == WM_CLOSE || matches!(command, CANCEL | 1 | 2) {
+                        form.respond(window, false);
+                    } else if command == SUBMIT
+                        && (w >> 16) == BN_CLICKED as usize
+                        && l != 0
+                        && l as HWND == form.submit
+                        && unsafe { GetFocus() } == form.submit
+                    {
+                        form.respond(window, true);
+                    }
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+    }
     if message_id == WM_COMMAND && !matches!(command, SUBMIT | 1 | CANCEL | 2 | COPY | LIST) {
         return 0;
     }
@@ -849,7 +942,6 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
                         }
                     }
                     CANCEL | 2 => {
-                        form.cancel();
                         unsafe { DestroyWindow(window) };
                     }
                     COPY => {
@@ -863,7 +955,6 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
                 return 0;
             }
             WM_CLOSE => {
-                form.cancel();
                 unsafe { DestroyWindow(window) };
                 return 0;
             }
@@ -883,12 +974,18 @@ impl Form {
         match self.kind {
             FormKind::File(_) => 445,
             FormKind::Folder(_) => 315,
-            FormKind::Consent { .. } => 355,
+            FormKind::Consent { .. } => 395,
             FormKind::Approvals(_) => 485,
         }
     }
 }
 fn form(mut form: Form) -> Result<()> {
+    let window = show_form(&mut form)?;
+    message_loop(window);
+    Ok(())
+}
+
+fn show_form(form: &mut Form) -> Result<HWND> {
     let height = form.height();
     let mut bounds = windows_sys::Win32::Foundation::RECT {
         left: 0,
@@ -905,19 +1002,41 @@ fn form(mut form: Form) -> Result<()> {
         style,
         WS_EX_CONTROLPARENT,
         (bounds.right - bounds.left, bounds.bottom - bounds.top),
-        (&mut form as *mut Form).cast(),
+        (form as *mut Form).cast(),
     )?;
     unsafe {
+        if form.consent.is_some()
+            && (form.dismiss.is_null()
+                || form.submit.is_null()
+                || form.output.is_null()
+                || form.hint.is_null()
+                || (matches!(
+                    form.kind,
+                    FormKind::Consent {
+                        justification: true,
+                        ..
+                    }
+                ) && form.reason.is_null())
+                || SetTimer(window, CONSENT_TIMER, 1000, None) == 0)
+        {
+            DestroyWindow(window);
+            bail!("동의 창을 준비하지 못했습니다.");
+        }
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
-        SetFocus(if form.list.is_null() {
+        SetFocus(if form.consent.is_some() {
+            form.dismiss
+        } else if form.list.is_null() {
             form.output
         } else {
             form.list
         });
+        if form.consent.is_some() && GetFocus() != form.dismiss {
+            DestroyWindow(window);
+            bail!("취소 버튼을 선택할 수 없어 동의 창을 닫았습니다.");
+        }
     }
-    message_loop(window);
-    Ok(())
+    Ok(window)
 }
 
 fn copy_to_clipboard(window: HWND, text: &str) -> Result<()> {
@@ -997,12 +1116,44 @@ fn create_window(
 fn message_loop(dialog: HWND) {
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
-        unsafe {
-            if dialog.is_null() || IsDialogMessageW(dialog, &msg) == 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        dispatch(dialog, &msg);
+    }
+}
+
+fn dispatch(dialog: HWND, msg: &MSG) {
+    unsafe {
+        if !dialog.is_null() {
+            let state = GetWindowLongPtrW(dialog, GWLP_USERDATA) as *const Form;
+            if let Some(form) = state.as_ref().filter(|f| f.consent.is_some()) {
+                // IsDialogMessage can promote the focused push button to default
+                // and activate it on Enter. Keep consent navigation independent.
+                if msg.hwnd == dialog || IsChild(dialog, msg.hwnd) != 0 {
+                    match (msg.message, msg.wParam as u16) {
+                        (WM_KEYDOWN | WM_CHAR, VK_RETURN | VK_ESCAPE) => {
+                            SendMessageW(dialog, WM_CLOSE, 0, 0);
+                            return;
+                        }
+                        (WM_KEYDOWN, VK_TAB) => {
+                            let back = GetKeyState(VK_SHIFT.into()) < 0;
+                            let next = GetNextDlgTabItem(dialog, GetFocus(), back.into());
+                            SetFocus(if next.is_null() { form.dismiss } else { next });
+                            return;
+                        }
+                        (WM_KEYDOWN, VK_SPACE)
+                            if msg.hwnd == form.submit
+                                && (GetFocus() != form.submit || msg.lParam & (1 << 30) != 0) =>
+                        {
+                            return
+                        }
+                        _ => {}
+                    }
+                }
+            } else if IsDialogMessageW(dialog, msg) != 0 {
+                return;
             }
         }
+        TranslateMessage(msg);
+        DispatchMessageW(msg);
     }
 }
 
