@@ -91,12 +91,7 @@ pub fn run() -> Result<()> {
                 RequestOperation::Drop
             };
             let path = client::absolute(OsStr::new(path))?;
-            let scope = if cmd == "--gui-elevate" {
-                "권한 상승"
-            } else {
-                "제한된 권한"
-            };
-            if !confirm(&format!("{scope}으로 실행을 요청할까요?\r\n{path}")) {
+            if !confirm(&super::immediate_prompt(&path, cmd == "--gui-elevate")) {
                 return Ok(());
             }
             let reply = call(operation, path)?;
