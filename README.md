@@ -117,9 +117,10 @@ The tray builds against native Win32 and Shell APIs.
    children. The `elev.app.nochild` template independently prohibits creating
    child processes.
 
-6. On each VM open a standard-user RDP session. Use Explorer's **NAL - Inspect
-   and request approval** verb on an EXE, then copy the displayed evidence and
-   submit a request with a known argument vector. Use the folder and background
+6. On each VM open a standard-user RDP session. Use Explorer's
+   **NAL - 파일 정보 확인 및 승인 요청** verb on an EXE, then copy the displayed
+   evidence and submit a request with a known argument vector.
+   Use the folder and background
    verbs with `Self` and `Tree` requests in a registered NTFS root. Windows 11
    lists the verbs under **Show more options**. Include a folder name containing
    spaces and Korean characters, and check separate user sessions cannot see
