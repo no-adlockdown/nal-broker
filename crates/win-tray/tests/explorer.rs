@@ -7,13 +7,8 @@ fn explorer_actions_keep_unicode_and_their_original_arguments() {
     let verbs: Vec<_> = text.lines().filter(|s| s.contains("Mode = ")).collect();
     let expected = [
         ("*", "파일 정보 확인 및 승인 요청", "--gui-inspect", "%1"),
-        (
-            "exefile",
-            "관리자 권한으로 실행 요청",
-            "--gui-elevate",
-            "%1",
-        ),
-        ("exefile", "제한된 권한으로 실행", "--gui-drop", "%1"),
+        ("exefile", "관리자 권한으로 실행…", "--gui-elevate", "%1"),
+        ("exefile", "제한된 권한으로 실행…", "--gui-drop", "%1"),
         ("Directory", "폴더 권한 요청", "--gui-request-acl", "%1."),
         (
             r"Directory\Background",

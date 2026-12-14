@@ -49,3 +49,24 @@ fn cancel_error_retry_and_double_click() {
     assert_eq!(guard.run(|| Ok::<_, ()>(true)), Some(Ok(true)));
     assert_eq!(guard.run(|| Ok::<_, ()>(true)), None);
 }
+
+#[cfg(any(windows, test))]
+fn immediate_prompt(path: &str, elevated: bool) -> String {
+    let scope = if elevated {
+        "관리자 권한"
+    } else {
+        "제한된 권한"
+    };
+    format!("대상 파일\r\n{path}\r\n\r\n정책이 허용하면 지금 {scope}으로 실행합니다. 계속할까요?")
+}
+
+#[test]
+fn immediate_actions_identify_the_file_and_distinguish_submission() {
+    let path = r"C:\Demo\예제 프로그램.exe";
+    for (elevated, scope) in [(true, "관리자 권한"), (false, "제한된 권한")] {
+        let text = immediate_prompt(path, elevated);
+        assert!(text.contains(path));
+        assert!(text.contains(&format!("지금 {scope}으로 실행합니다")));
+        assert!(!text.contains("요청"));
+    }
+}

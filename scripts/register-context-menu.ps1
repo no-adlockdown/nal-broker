@@ -5,8 +5,8 @@ $ErrorActionPreference = 'Stop'
 $launcher = 'C:\Program Files\NAL\nal-tray.exe'
 $verbs = @(
     @{ Class = '*'; Id = 'NAL.Inspect'; Label = 'NAL - 파일 정보 확인 및 승인 요청'; Mode = '--gui-inspect'; Path = '%1' },
-    @{ Class = 'exefile'; Id = 'NAL.Elevate'; Label = 'NAL - 관리자 권한으로 실행 요청'; Mode = '--gui-elevate'; Path = '%1' },
-    @{ Class = 'exefile'; Id = 'NAL.Drop'; Label = 'NAL - 제한된 권한으로 실행'; Mode = '--gui-drop'; Path = '%1' },
+    @{ Class = 'exefile'; Id = 'NAL.Elevate'; Label = 'NAL - 관리자 권한으로 실행…'; Mode = '--gui-elevate'; Path = '%1' },
+    @{ Class = 'exefile'; Id = 'NAL.Drop'; Label = 'NAL - 제한된 권한으로 실행…'; Mode = '--gui-drop'; Path = '%1' },
     @{ Class = 'Directory'; Id = 'NAL.RequestFolder'; Label = 'NAL - 폴더 권한 요청'; Mode = '--gui-request-acl'; Path = '%1.' },
     @{ Class = 'Directory\Background'; Id = 'NAL.RequestFolder'; Label = 'NAL - 폴더 권한 요청'; Mode = '--gui-request-acl'; Path = '%V.' }
 )
