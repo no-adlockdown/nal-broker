@@ -127,7 +127,12 @@ fn consent_window() -> Result<()> {
         FAIL.set(case.ends_with("-error"));
         let mut f = Form::new(
             "권한 상승 확인 · 시험",
-            "경로\r\nDemo.exe\r\n\r\n서명자\r\n예제 제조사\r\n\r\n인자\r\n인자 없음".into(),
+            consent_text(
+                r"C:\Apps\Inventory.exe",
+                "Example Tools",
+                &[],
+                &"12".repeat(32),
+            ),
             FormKind::Consent {
                 nonce: vec![0; 32],
                 digest: "demo".into(),
@@ -141,6 +146,10 @@ fn consent_window() -> Result<()> {
         let w = show_form(&mut f)?;
         pump(w);
         assert_cancel_default(w, &f);
+        assert_eq!(f.text(f.dismiss), "취소");
+        assert_eq!(f.text(f.submit), "실행 승인");
+        assert!(f.text(f.output).contains(&"12".repeat(32)));
+        assert!(f.text(f.output).contains(r"C:\Apps\Inventory.exe"));
         unsafe {
             assert_eq!(GetFocus(), f.dismiss, "{case} initial focus");
             match case {
@@ -332,6 +341,19 @@ fn capture(window: HWND, name: &str) -> Result<()> {
 }
 
 #[test]
+fn consent_path_matches_explorer_and_stays_on_one_line() {
+    let path = r"\\server\팀 문서\Today's Report.exe";
+    let text = consent_text(path, "Example", &[], "abcd");
+    assert_eq!(text.lines().next().unwrap(), format!("대상 경로\t{path}"));
+    let escaped = consent_text("x\r\n\tfile.exe", "Example", &[], "abcd");
+    assert!(escaped
+        .lines()
+        .next()
+        .unwrap()
+        .ends_with(r"x\r\n\tfile.exe"));
+}
+
+#[test]
 fn tray_refresh_only_updates_changed_labels_and_notices() {
     let mut tray = Tray::default();
     let mut s = UserTrayState {
@@ -409,6 +431,11 @@ fn request_windows() -> Result<()> {
         signer_cn: "Example Tools".into(),
         ..Default::default()
     };
+    let unverified = FileEvidence {
+        final_path: format!("C:\\{}Inventory.exe", "문서 및 보고서\\".repeat(15)),
+        file_sha256: vec![0xab; 32],
+        ..Default::default()
+    };
     let grant = UserApprovalSummary {
         request_id: "DEMO-042".into(),
         target_path: file.final_path.clone(),
@@ -426,6 +453,13 @@ fn request_windows() -> Result<()> {
         ..Default::default()
     };
     let items = vec![grant, pending];
+    let folder = FileEvidence {
+        is_directory: true,
+        final_path: r"C:\Reports".into(),
+        matched_managed_root_id: Some("Reports".into()),
+        file_id_128: vec![0x34; 16],
+        ..Default::default()
+    };
     for (name, mut f) in [
         (
             "file",
@@ -435,8 +469,8 @@ fn request_windows() -> Result<()> {
             "folder",
             Form::new(
                 "폴더 권한 결재 요청",
-                "C:\\Reports\r\n관리 루트  Reports\r\n객체 ID  0012".into(),
-                FormKind::Folder(FileEvidence::default()),
+                folder_text(&folder),
+                FormKind::Folder(folder),
             ),
         ),
         (
@@ -455,6 +489,14 @@ fn request_windows() -> Result<()> {
                 FormKind::Approvals(items),
             ),
         ),
+        (
+            "unverified",
+            Form::new(
+                "파일 정보",
+                evidence_text(&unverified),
+                FormKind::File(unverified),
+            ),
+        ),
     ] {
         if name == "scaled-approvals" {
             f.scale = 144;
@@ -462,6 +504,20 @@ fn request_windows() -> Result<()> {
         let window = show_form(&mut f)?;
         pump(window);
         unsafe {
+            if let FormKind::File(e) = &f.kind {
+                let text = f.text(f.output);
+                assert!(text.contains(&e.final_path));
+                assert!(text.contains(&hex::encode(&e.file_sha256)));
+                assert_eq!(
+                    f.text(f.status),
+                    if e.signature_trusted {
+                        "서명 유효"
+                    } else {
+                        "서명 확인 불가"
+                    }
+                );
+                assert_eq!(f.text(f.ttl), "0");
+            }
             if !f.list.is_null() {
                 assert_eq!(IsWindowEnabled(f.submit), 0);
                 assert_eq!(IsWindowEnabled(f.copy_id), 0);
@@ -509,6 +565,10 @@ fn request_windows() -> Result<()> {
             let before = rect(f.dismiss);
             let r = rect(window);
             let output = rect(f.output);
+            let divider = rect(f.divider);
+            assert!(output.bottom < divider.top && divider.bottom < before.top);
+            let status = (!f.status.is_null()).then(|| rect(f.status));
+            let preset = (!f.preset.is_null()).then(|| rect(f.preset));
             assert_ne!(
                 SetWindowPos(
                     window,
@@ -523,6 +583,13 @@ fn request_windows() -> Result<()> {
             );
             assert_eq!(rect(f.dismiss).right, before.right + 72);
             assert_eq!(rect(f.output).right, output.right + 72);
+            assert_eq!(rect(f.divider).right, divider.right + 72);
+            if let Some(r) = status {
+                assert_eq!(rect(f.status).right, r.right + 72);
+            }
+            if let Some(r) = preset {
+                assert_eq!(rect(f.preset).right, r.right + 72);
+            }
             assert!(rect(f.submit).right < rect(f.dismiss).left);
             assert!(rect(f.output).bottom < rect(f.submit).top);
             key(window, VK_ESCAPE, false);

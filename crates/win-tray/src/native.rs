@@ -22,7 +22,7 @@ use windows_sys::Win32::{
     Foundation::RECT,
     Graphics::Gdi::{InvalidateRect, COLOR_WINDOW},
     System::SystemServices::{SS_CENTER, SS_CENTERIMAGE, SS_NOPREFIX},
-    UI::Controls::{EM_SETMARGINS, EM_SETRECTNP},
+    UI::Controls::{EM_SETMARGINS, EM_SETRECTNP, EM_SETTABSTOPS},
 };
 use windows_sys::{
     core::w,
@@ -55,13 +55,13 @@ const CANCEL: u16 = 102;
 const LIST: u16 = 103;
 const COPY_ID: u16 = 104;
 const WIDTH: i32 = 684;
-const EDGE: i32 = 20;
+const EDGE: i32 = 22;
 const FULL: i32 = WIDTH - 2 * EDGE;
-const FIELD: i32 = 174;
+const FIELD: i32 = 162;
 const ROW: i32 = 40;
-const FOOTER: i32 = 56;
+const FOOTER: i32 = 54;
 const CONSENT_TIMER: usize = 1;
-const CONSENT_GUIDE: &str = "Enter 또는 Esc는 취소합니다. 승인하려면 승인 버튼을 클릭하거나 Tab으로 이동한 뒤 Space를 누르세요.";
+const CONSENT_GUIDE: &str = "Enter 또는 Esc를 누르면 취소됩니다.\r\n승인하려면 ‘실행 승인’을 클릭하거나 Tab으로 이동해 Space를 누르세요.";
 
 pub fn run() -> Result<()> {
     unsafe {
@@ -92,12 +92,7 @@ pub fn run() -> Result<()> {
                 .evidence
                 .context("폴더 정보 없음")?;
             ensure!(evidence.is_directory, "폴더를 선택하세요");
-            let detail = format!(
-                "{}\r\n관리 루트  {}\r\n객체 ID  {}",
-                evidence.final_path,
-                evidence.matched_managed_root_id.as_deref().unwrap_or("-"),
-                hex::encode(&evidence.file_id_128)
-            );
+            let detail = folder_text(&evidence);
             form(Form::new(
                 "폴더 권한 결재 요청",
                 detail,
@@ -132,13 +127,7 @@ pub fn run() -> Result<()> {
                 .read_to_end(&mut prompt)?;
             ensure!(prompt.len() <= 192 * 1024, "상승 요청이 너무 큽니다");
             let prompt: wire::ConsentPrompt = serde_json::from_slice(&prompt)?;
-            let details = format!(
-                "경로\r\n{:?}\r\n\r\nSHA-256\r\n{}\r\n\r\n서명자\r\n{}\r\n\r\n인자\r\n{}",
-                prompt.path,
-                prompt.sha256,
-                shown(&prompt.signer),
-                argument_text(&prompt.args)
-            );
+            let details = consent_text(&prompt.path, &prompt.signer, &prompt.args, &prompt.sha256);
             form(Form::new(
                 "권한 상승 확인",
                 details,
@@ -207,16 +196,47 @@ fn argument_text(args: &[String]) -> String {
     }
 }
 
+fn consent_text(path: &str, signer: &str, args: &[String], hash: &str) -> String {
+    // Preserve Explorer separators. Keep control characters escaped so that
+    // a path cannot add a second line or another label to the prompt.
+    let mut display = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '\\' | '\'') {
+            display.push(c);
+        } else {
+            display.extend(c.escape_debug());
+        }
+    }
+    format!(
+        "대상 경로\t{display}\r\n\r\n서명자\t{}\r\n\r\n실행 인자\t{}\r\n\r\nSHA-256\r\n{hash}",
+        shown(signer),
+        argument_text(args)
+    )
+}
+
+fn folder_text(e: &FileEvidence) -> String {
+    format!(
+        "대상 폴더\t{}\r\n관리 루트\t{}\r\n객체 ID\t{}",
+        e.final_path,
+        e.matched_managed_root_id.as_deref().unwrap_or("정보 없음"),
+        shown(&hex::encode(&e.file_id_128))
+    )
+}
+
 fn evidence_text(e: &FileEvidence) -> String {
     let mut text = format!(
         concat!(
-            "대상  {}\r\n제조사  {}\r\n서명자  {}\r\n서명 상태  {} ({}, 0x{:08X})\r\n",
-            "제품  {}\r\n버전  {}\r\n\r\nSHA-256\r\n{}\r\n\r\nCI SHA-256\r\n{}\r\n",
-            "게시자  {}\r\n인증서 SHA-256  {}\r\nMOTW  {}"
+            "대상 경로\t{}\r\n서명자\t{}\r\n제조사\t{}\r\n제품\t{}\r\n버전\t{}\r\n",
+            "\r\nSHA-256\r\n{}\r\n\r\n",
+            "서명 상태\t{} ({}, 0x{:08X})\r\n\r\nCI SHA-256\r\n{}\r\n\r\n",
+            "게시자\t{}\r\n인증서 SHA-256\r\n{}\r\nMOTW\t{}"
         ),
         e.final_path,
-        shown(&e.company_name),
         shown(&e.signer_cn),
+        shown(&e.company_name),
+        shown(&e.product_name),
+        shown(&e.file_version),
+        shown(&hex::encode(&e.file_sha256)),
         if e.signature_trusted {
             "유효"
         } else {
@@ -224,9 +244,6 @@ fn evidence_text(e: &FileEvidence) -> String {
         },
         shown(&e.signature_source),
         e.wintrust_status as u32,
-        shown(&e.product_name),
-        shown(&e.file_version),
-        hex::encode(&e.file_sha256),
         shown(&hex::encode(&e.authenticode_sha256)),
         shown(&e.publisher_dn),
         shown(&hex::encode(&e.leaf_cert_sha256)),
@@ -269,6 +286,8 @@ struct Form {
     stage: HWND,
     remaining: HWND,
     copy_id: HWND,
+    divider: HWND,
+    status: HWND,
     fonts: style::Fonts,
     contrast: std::cell::Cell<bool>,
     compact: i32,
@@ -298,6 +317,8 @@ impl Form {
             stage: null_mut(),
             remaining: null_mut(),
             copy_id: null_mut(),
+            divider: null_mut(),
+            status: null_mut(),
             fonts: style::Fonts::default(),
             contrast: std::cell::Cell::new(true),
             compact: 0,
@@ -341,52 +362,73 @@ impl Form {
         self.contrast.set(style::high_contrast());
         let (heading, intro) = match &self.kind {
             FormKind::File(e) => (
-                "파일 정보 및 결재 요청",
-                if e.signature_trusted {
-                    "서명이 유효합니다. 아래에서 대상과 제조사를 확인한 뒤 신청하세요."
+                "파일 권한 요청",
+                if e.msi_has_custom_actions {
+                    "추가 작업이 포함된 설치 파일입니다. 아래에서 서명과 작업 내용을 확인하세요."
+                } else if e.signature_trusted {
+                    "대상 경로와 서명자를 확인한 후 필요한 권한을 선택하세요."
                 } else {
-                    "서명을 확인할 수 없습니다. 신청 전에 파일 출처와 대상을 확인하세요."
+                    "이 파일의 서명을 확인할 수 없습니다. 신청 전에 파일 출처를 확인하세요."
                 },
             ),
             FormKind::Folder(_) => (
                 "폴더 권한 요청",
-                "필요한 범위와 권한만 선택하세요. 처음에는 이 폴더만 선택됩니다.",
+                "업무에 필요한 권한과 적용 범위를 선택하세요. 기본 범위는 선택한 폴더입니다.",
             ),
             FormKind::Consent { .. } => (
-                "권한 상승 확인",
-                "직접 요청한 작업인지 확인하고 경로, 서명자와 인자를 대조하세요.",
+                "관리자 권한으로 실행할까요?",
+                "직접 요청한 파일인지 확인하세요. 경로와 서명자, 실행 인자가 다르면 취소하세요.",
             ),
-            FormKind::Approvals(_) => ("내 결재 요청 현황", self.detail.as_str()),
+            FormKind::Approvals(_) => ("내 결재 요청", self.detail.as_str()),
         };
         self.add(
             window,
             w!("STATIC"),
             "NAL",
             SS_CENTER | SS_CENTERIMAGE,
-            [EDGE, 16, 54, 30],
+            [EDGE, 18, 50, 27],
             BRAND,
         );
         self.add(
             window,
             w!("STATIC"),
             heading,
-            SS_CENTERIMAGE,
-            [88, 14, WIDTH - 108, 34],
+            SS_CENTERIMAGE | SS_NOPREFIX,
+            [85, 14, WIDTH - 260, 35],
             HEADING,
         );
+        let status = match &self.kind {
+            FormKind::File(e) => Some(if e.signature_trusted {
+                ("서명 유효".to_string(), style::SIGNED)
+            } else {
+                ("서명 확인 불가".to_string(), style::CAUTION)
+            }),
+            FormKind::Approvals(items) => Some((format!("요청 {}건", items.len()), STAGE)),
+            _ => None,
+        };
+        if let Some((text, id)) = status {
+            self.status = self.add(
+                window,
+                w!("STATIC"),
+                &text,
+                SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX,
+                [WIDTH - EDGE - 126, 18, 126, 27],
+                id,
+            );
+        }
         self.add(
             window,
             w!("STATIC"),
             intro,
             SS_NOPREFIX,
-            [EDGE, 55, FULL, 28],
+            [EDGE, 56, FULL, 32],
             INTRO,
         );
-        let mut top = 86;
+        let mut top = 88;
         let height = match &self.kind {
-            FormKind::Folder(_) => 80,
-            FormKind::File(_) => 178,
-            FormKind::Consent { .. } => 214,
+            FormKind::Folder(_) => 84,
+            FormKind::File(_) => 184,
+            FormKind::Consent { .. } => 206,
             FormKind::Approvals(items) => {
                 self.list = self.add(
                     window,
@@ -395,7 +437,7 @@ impl Form {
                     WS_BORDER
                         | WS_TABSTOP
                         | WS_VSCROLL
-                        | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+                        | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_USETABSTOPS) as u32,
                     [EDGE, top, FULL, 108],
                     LIST,
                 );
@@ -407,8 +449,9 @@ impl Form {
                         (26 * self.scale / 96) as LPARAM,
                     );
                 }
+                set_columns(self.list, LB_SETTABSTOPS);
                 for a in items {
-                    let name = format!("  {}    ·    {}", state_name(&a.state), a.target_path);
+                    let name = format!("  {}\t{}", state_name(&a.state), a.target_path);
                     unsafe {
                         SendMessageW(self.list, LB_ADDSTRING, 0, wide(&name).as_ptr() as LPARAM);
                     }
@@ -440,26 +483,24 @@ impl Form {
                     INTRO,
                 );
                 top += 32;
-                162
+                158
             }
         } - self.compact;
         self.output = self.add(
             window,
             w!("EDIT"),
             &self.detail,
-            WS_TABSTOP
-                | WS_BORDER
-                | WS_VSCROLL
-                | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+            WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
             [EDGE, top, FULL, height],
             style::EVIDENCE,
         );
+        set_columns(self.output, EM_SETTABSTOPS);
         self.inset_details();
-        top += height + 16;
+        top += height + 20;
         match self.kind {
             FormKind::File(ref e) => {
                 let runnable = e.is_pe && e.final_path.to_ascii_lowercase().ends_with(".exe");
-                self.label(window, "결재 종류", top);
+                self.label(window, "요청 권한", top);
                 self.preset = self.combo(
                     window,
                     top,
@@ -471,13 +512,13 @@ impl Form {
                         &["실행 허용"]
                     },
                 );
-                self.label(window, "인자 (Windows 형식)", top + ROW);
+                self.label(window, "실행 인자 (선택)", top + ROW);
                 self.args = self.input(window, "", top + ROW, WIDTH - FIELD - EDGE);
                 self.reason_ttl(window, top + 2 * ROW, "0");
                 self.add(
                     window,
                     w!("BUTTON"),
-                    "정보 복사",
+                    "전체 정보 복사",
                     WS_TABSTOP,
                     [EDGE, self.height() - FOOTER, 124, 36],
                     COPY,
@@ -520,7 +561,7 @@ impl Form {
             }
             FormKind::Consent { justification, .. } => {
                 if justification {
-                    self.label(window, "상승 사유", top);
+                    self.label(window, "실행 사유 (필수)", top);
                     self.reason = self.input(window, "", top, WIDTH - FIELD - EDGE);
                     top += ROW;
                 }
@@ -532,7 +573,7 @@ impl Form {
                     [EDGE, top, FULL, 48],
                     GUIDE,
                 );
-                self.action_buttons(window, "승인");
+                self.action_buttons(window, "실행 승인");
             }
             FormKind::Approvals(_) => {
                 self.copy_id = self.add(
@@ -556,6 +597,14 @@ impl Form {
             (BS_DEFPUSHBUTTON, BS_PUSHBUTTON)
         };
         let top = self.height() - FOOTER;
+        self.divider = self.add(
+            window,
+            w!("STATIC"),
+            "",
+            0,
+            [EDGE, top - 15, FULL, 1],
+            style::DIVIDER,
+        );
         self.submit = self.add(
             window,
             w!("BUTTON"),
@@ -567,7 +616,11 @@ impl Form {
         self.dismiss = self.add(
             window,
             w!("BUTTON"),
-            "닫기 / 취소",
+            if self.consent.is_some() {
+                "취소"
+            } else {
+                "닫기"
+            },
             WS_TABSTOP | cancel_style as u32,
             [WIDTH - EDGE - 112, top, 112, 36],
             CANCEL,
@@ -635,7 +688,7 @@ impl Form {
             w!("COMBOBOX"),
             "",
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
-            [FIELD, top, 310, 170],
+            [FIELD, top, WIDTH - FIELD - EDGE, 170],
             0,
         );
         for item in items {
@@ -650,9 +703,9 @@ impl Form {
     }
 
     fn reason_ttl(&mut self, window: HWND, top: i32, default: &str) {
-        self.label(window, "사유 (필수)", top);
+        self.label(window, "요청 사유 (필수)", top);
         self.reason = self.input(window, "", top, WIDTH - FIELD - EDGE);
-        self.label(window, "요청 기간 (초)", top + ROW);
+        self.label(window, "유효 기간 (초)", top + ROW);
         self.ttl = self.input(window, default, top + ROW, 110);
         self.add(
             window,
@@ -660,7 +713,7 @@ impl Form {
             if default == "0" {
                 "0을 입력하면 정책 기본값을 사용합니다."
             } else {
-                "기본 요청 기간은 8시간입니다."
+                "기본값 28,800초는 8시간입니다."
             },
             SS_CENTERIMAGE,
             [FIELD + 124, top + ROW, 354, 30],
@@ -709,7 +762,7 @@ impl Form {
                 remaining,
                 guide,
                 format!(
-                    "지원번호  {}\r\n대상  {}\r\n\r\n처리 내용  {}\r\n템플릿  {}\r\n승인 인자  {}",
+                    "지원번호\t{}\r\n대상 경로\t{}\r\n\r\n처리 내용\t{}\r\n템플릿\t{}\r\n승인 인자\t{}",
                     a.request_id,
                     a.target_path,
                     shown(&a.decision_note),
@@ -1196,10 +1249,10 @@ const FORM_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
 impl Form {
     fn height(&self) -> i32 {
         (match self.kind {
-            FormKind::File(_) => 500,
-            FormKind::Folder(_) => 442,
-            FormKind::Consent { justification, .. } => 432 + if justification { ROW } else { 0 },
-            FormKind::Approvals(_) => 512,
+            FormKind::File(_) => 526,
+            FormKind::Folder(_) => 466,
+            FormKind::Consent { justification, .. } => 442 + if justification { ROW } else { 0 },
+            FormKind::Approvals(_) => 526,
         }) - self.compact
     }
 
@@ -1228,9 +1281,12 @@ impl Form {
         let unit = |value: i32| value * self.scale / 96;
         for control in [
             self.output,
+            self.divider,
+            self.status,
             self.list,
             self.reason,
             self.args,
+            self.preset,
             self.submit,
             self.dismiss,
         ] {
@@ -1240,6 +1296,18 @@ impl Form {
             unsafe {
                 let mut rect = RECT::default();
                 if GetWindowRect(control, &mut rect) == 0 {
+                    continue;
+                }
+                if control == self.status {
+                    SetWindowPos(
+                        control,
+                        null_mut(),
+                        width - unit(EDGE + 126),
+                        unit(18),
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
                     continue;
                 }
                 let anchor = if control == self.submit {
@@ -1260,18 +1328,24 @@ impl Form {
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 } else {
-                    let x = if control == self.reason || control == self.args {
-                        FIELD
-                    } else {
-                        EDGE
-                    };
+                    let x =
+                        if control == self.reason || control == self.args || control == self.preset
+                        {
+                            FIELD
+                        } else {
+                            EDGE
+                        };
                     SetWindowPos(
                         control,
                         null_mut(),
                         0,
                         0,
                         width - unit(EDGE) - unit(x),
-                        rect.bottom - rect.top,
+                        if control == self.preset {
+                            unit(170)
+                        } else {
+                            rect.bottom - rect.top
+                        },
                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                     if control == self.output {
@@ -1282,6 +1356,15 @@ impl Form {
         }
     }
 }
+// Both native controls accept a tab stop in dialog units. No custom painting
+// or inaccessible owner-drawn list is needed for the label/value columns.
+fn set_columns(control: HWND, message: u32) {
+    let stop = 66_i32;
+    unsafe {
+        SendMessageW(control, message, 1, (&stop as *const i32) as LPARAM);
+    }
+}
+
 fn form(mut form: Form) -> Result<()> {
     let window = show_form(&mut form)?;
     message_loop(window);

@@ -13,6 +13,9 @@ pub(super) const STAGE: u16 = 113;
 pub(super) const SECONDARY: u16 = 114;
 pub(super) const GUIDE: u16 = 115;
 pub(super) const EVIDENCE: u16 = 116;
+pub(super) const SIGNED: u16 = 117;
+pub(super) const CAUTION: u16 = 118;
+pub(super) const DIVIDER: u16 = 119;
 
 #[derive(Default)]
 pub(super) struct Fonts {
@@ -53,7 +56,7 @@ impl Fonts {
     pub(super) fn for_control(&self, id: u16) -> WPARAM {
         let face = match id {
             HEADING => self.title,
-            BRAND | STAGE | SUBMIT | CANCEL => self.strong,
+            BRAND | STAGE | SIGNED | CAUTION | SUBMIT | CANCEL => self.strong,
             _ => self.body,
         };
         if face.is_null() {
@@ -104,12 +107,15 @@ pub(super) fn colors(dc: HDC, child: HWND, contrast: bool) -> LRESULT {
             system
         } else {
             match id {
-                BRAND => (rgb(255, 255, 255), rgb(0, 104, 95)),
-                HEADING => (rgb(21, 38, 56), system.1),
-                INTRO | SECONDARY => (rgb(72, 91, 111), system.1),
-                STAGE => (rgb(21, 63, 80), rgb(228, 241, 246)),
-                EVIDENCE => (rgb(21, 38, 56), rgb(245, 248, 250)),
-                GUIDE => (rgb(21, 63, 80), rgb(239, 247, 250)),
+                BRAND => (rgb(255, 255, 255), rgb(37, 44, 39)),
+                HEADING => (rgb(32, 36, 31), system.1),
+                INTRO | SECONDARY => (rgb(84, 91, 82), system.1),
+                STAGE => (rgb(39, 47, 39), rgb(235, 238, 232)),
+                SIGNED => (rgb(30, 89, 55), rgb(235, 244, 237)),
+                CAUTION => (rgb(130, 70, 10), rgb(255, 244, 222)),
+                DIVIDER => (system.0, rgb(215, 220, 213)),
+                EVIDENCE => (rgb(32, 36, 31), rgb(245, 246, 243)),
+                GUIDE => (rgb(65, 68, 64), system.1),
                 _ => system,
             }
         };
