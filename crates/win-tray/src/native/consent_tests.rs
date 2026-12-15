@@ -7,6 +7,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardState, IsWindowEnabled, SetKeyboardState, VK_F4,
 };
 
+// Both desktop tests register the same process-wide window class.
+static DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 thread_local! {
     static FAIL: Cell<bool> = const { Cell::new(false) };
     static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
@@ -94,6 +97,7 @@ fn back_tab(window: HWND) {
 #[test]
 #[ignore = "requires an isolated interactive Windows desktop"]
 fn consent_window() -> Result<()> {
+    let _desktop = DESKTOP.lock().unwrap();
     unsafe {
         SetProcessDPIAware();
     }
@@ -323,6 +327,208 @@ fn capture(window: HWND, name: &str) -> Result<()> {
         DeleteDC(dc);
         ensure!(ok);
         std::fs::write(PathBuf::from(dir).join(format!("{name}.bmp")), data)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn tray_refresh_only_updates_changed_labels_and_notices() {
+    let mut tray = Tray::default();
+    let mut s = UserTrayState {
+        server_online: true,
+        applied_bundle_version: 4,
+        ..Default::default()
+    };
+    let mut notes = Vec::new();
+    let mut emit = |name: &str, text: &str| notes.push((name.to_owned(), text.to_owned()));
+    for n in 0..100 {
+        s.my_approvals.push(UserApprovalSummary {
+            request_id: n.to_string(),
+            state: "pending".into(),
+            target_path: format!("File {n}"),
+            ..Default::default()
+        });
+    }
+    assert!(tray.update(Some(s.clone()), &mut emit));
+    assert!(tray.approvals.is_empty());
+    // The heartbeat timestamp and user-specific fields aren't part of the tooltip.
+    for n in 1..=100 {
+        s.last_sync_unix = n;
+        assert!(!tray.update(Some(s.clone()), &mut emit));
+    }
+    s.my_approvals[0].state = "approved_grant".into();
+    s.my_approvals[1].state = "rejected".into();
+    s.my_approvals[1].decision_note = "사유 확인".into();
+    s.recent_blocks.push(wire::v2::UserBlockNotice {
+        path: "File 2".into(),
+        ..Default::default()
+    });
+    assert!(!tray.update(Some(s.clone()), &mut emit));
+    assert_eq!(tray.approvals.len(), 2);
+    s.my_approvals.reverse();
+    assert!(!tray.update(Some(s.clone()), &mut emit));
+    s.applied_bundle_version += 1;
+    assert!(tray.update(Some(s.clone()), &mut emit));
+    s.server_online = false;
+    assert!(tray.update(Some(s.clone()), &mut emit));
+    s.enforce_mode = true;
+    assert!(tray.update(Some(s.clone()), &mut emit));
+    assert!(tray.update(None, &mut emit));
+    assert!(tray.approvals.is_empty() && tray.blocks.is_empty());
+    assert!(!tray.update(None, &mut emit));
+    assert!(tray.update(Some(s), &mut emit));
+    assert_eq!(
+        notes,
+        vec![
+            ("승인됨".into(), "File 0".into()),
+            ("반려됨".into(), "사유 확인".into()),
+            ("실행이 차단되었습니다".into(), "File 2".into()),
+        ]
+    );
+}
+
+// The forms use fixture data and are closed with Esc.
+// No broker operation or clipboard write is needed to check selection and layout.
+#[test]
+#[ignore = "requires an isolated interactive Windows desktop"]
+fn request_windows() -> Result<()> {
+    let _desktop = DESKTOP.lock().unwrap();
+    unsafe {
+        SetProcessDPIAware();
+    }
+    let file = FileEvidence {
+        final_path: r"C:\Apps\Inventory.exe".into(),
+        company_name: "Example Tools".into(),
+        product_name: "Inventory".into(),
+        file_version: "1.0".into(),
+        is_pe: true,
+        file_sha256: vec![0x12; 32],
+        authenticode_sha256: vec![0x56; 32],
+        signature_trusted: true,
+        signature_source: "Embedded".into(),
+        signer_cn: "Example Tools".into(),
+        ..Default::default()
+    };
+    let grant = UserApprovalSummary {
+        request_id: "DEMO-042".into(),
+        target_path: file.final_path.clone(),
+        state: "approved_grant".into(),
+        decision_note: "재고 조회에 한해 승인했습니다.".into(),
+        remaining_uses: 1,
+        grant_id: Some("demo".into()),
+        template_id: Some("elev.app.nochild".into()),
+        ..Default::default()
+    };
+    let pending = UserApprovalSummary {
+        request_id: "DEMO-041".into(),
+        target_path: r"C:\Apps\Report.exe".into(),
+        state: "pending".into(),
+        ..Default::default()
+    };
+    let items = vec![grant, pending];
+    for (name, mut f) in [
+        (
+            "file",
+            Form::new("파일 정보", evidence_text(&file), FormKind::File(file)),
+        ),
+        (
+            "folder",
+            Form::new(
+                "폴더 권한 결재 요청",
+                "C:\\Reports\r\n관리 루트  Reports\r\n객체 ID  0012".into(),
+                FormKind::Folder(FileEvidence::default()),
+            ),
+        ),
+        (
+            "approvals",
+            Form::new(
+                "내 결재 요청 현황",
+                "목록에서 요청을 선택하면 진행 상황과 다음 단계를 볼 수 있습니다.".into(),
+                FormKind::Approvals(items.clone()),
+            ),
+        ),
+        (
+            "scaled-approvals",
+            Form::new(
+                "내 결재 요청 현황",
+                "목록에서 요청을 선택하면 진행 상황과 다음 단계를 볼 수 있습니다.".into(),
+                FormKind::Approvals(items),
+            ),
+        ),
+    ] {
+        if name == "scaled-approvals" {
+            f.scale = 144;
+        }
+        let window = show_form(&mut f)?;
+        pump(window);
+        unsafe {
+            if !f.list.is_null() {
+                assert_eq!(IsWindowEnabled(f.submit), 0);
+                assert_eq!(IsWindowEnabled(f.copy_id), 0);
+                for (i, runnable) in [(1, false), (0, true)] {
+                    SendMessageW(f.list, LB_SETCURSEL, i, 0);
+                    f.select_approval();
+                    assert_eq!(IsWindowEnabled(f.submit) != 0, runnable);
+                    assert_ne!(IsWindowEnabled(f.copy_id), 0);
+                    assert_eq!(
+                        f.text(f.remaining),
+                        if runnable {
+                            "남은 실행 횟수 1회    ·    만료 시각 미확인"
+                        } else {
+                            "지원번호  DEMO-041"
+                        }
+                    );
+                    assert!(f.text(f.output).contains(if runnable {
+                        "DEMO-042"
+                    } else {
+                        "DEMO-041"
+                    }));
+                    assert_eq!(
+                        f.text(f.stage),
+                        if runnable {
+                            "승인됨"
+                        } else {
+                            "결재 대기"
+                        }
+                    );
+                }
+            }
+            if !f.reason.is_null() {
+                SetWindowTextW(f.reason, wide("월간 재고 보고서 작성").as_ptr());
+            }
+            if !f.choice.is_null() {
+                assert_eq!(SendMessageW(f.choice, BM_GETCHECK, 0, 0), 1);
+            }
+            pump(window);
+            capture(window, name)?;
+            let rect = |hwnd| {
+                let mut r = RECT::default();
+                assert_ne!(GetWindowRect(hwnd, &mut r), 0);
+                r
+            };
+            let before = rect(f.dismiss);
+            let r = rect(window);
+            let output = rect(f.output);
+            assert_ne!(
+                SetWindowPos(
+                    window,
+                    null_mut(),
+                    0,
+                    0,
+                    r.right - r.left + 72,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE
+                ),
+                0
+            );
+            assert_eq!(rect(f.dismiss).right, before.right + 72);
+            assert_eq!(rect(f.output).right, output.right + 72);
+            assert!(rect(f.submit).right < rect(f.dismiss).left);
+            assert!(rect(f.output).bottom < rect(f.submit).top);
+            key(window, VK_ESCAPE, false);
+            assert_eq!(IsWindow(window), 0);
+            assert_ne!(UnregisterClassW(w!("NalForm"), GetModuleHandleW(null())), 0);
+        }
     }
     Ok(())
 }

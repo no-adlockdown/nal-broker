@@ -1,3 +1,4 @@
+mod style;
 use super::consent::{Action, Consent};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
@@ -6,6 +7,7 @@ use std::{
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
+use style::{BRAND, GUIDE, HEADING, INTRO, SECONDARY, STAGE};
 use win_broker::{
     client,
     wire::{
@@ -16,11 +18,16 @@ use win_broker::{
         },
     },
 };
+use windows_sys::Win32::{
+    Foundation::RECT,
+    Graphics::Gdi::{InvalidateRect, COLOR_WINDOW},
+    System::SystemServices::{SS_CENTER, SS_CENTERIMAGE, SS_NOPREFIX},
+    UI::Controls::{EM_SETMARGINS, EM_SETRECTNP},
+};
 use windows_sys::{
     core::w,
     Win32::{
         Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, WPARAM},
-        Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT},
         System::{
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
             LibraryLoader::GetModuleHandleW,
@@ -46,6 +53,13 @@ const SUBMIT: u16 = 100;
 const COPY: u16 = 101;
 const CANCEL: u16 = 102;
 const LIST: u16 = 103;
+const COPY_ID: u16 = 104;
+const WIDTH: i32 = 684;
+const EDGE: i32 = 20;
+const FULL: i32 = WIDTH - 2 * EDGE;
+const FIELD: i32 = 174;
+const ROW: i32 = 40;
+const FOOTER: i32 = 56;
 const CONSENT_TIMER: usize = 1;
 const CONSENT_GUIDE: &str = "Enter 또는 Esc는 취소합니다. 승인하려면 승인 버튼을 클릭하거나 Tab으로 이동한 뒤 Space를 누르세요.";
 
@@ -195,12 +209,29 @@ fn argument_text(args: &[String]) -> String {
 
 fn evidence_text(e: &FileEvidence) -> String {
     let mut text = format!(
-        "대상  {}\r\n제조사  {}\r\n\r\nSHA-256\r\n{}\r\n\r\nCI SHA-256\r\n{}\r\n\r\n서명 상태  {} ({}, 0x{:08X})\r\n서명자  {}\r\n게시자  {}\r\n인증서 SHA-256  {}\r\n제품  {}\r\n버전  {}\r\nMOTW  {}",
-        e.final_path,shown(&e.company_name), hex::encode(&e.file_sha256), shown(&hex::encode(&e.authenticode_sha256)),
-        if e.signature_trusted { "유효" } else { "신뢰 확인 불가" }, shown(&e.signature_source),
-        e.wintrust_status as u32, shown(&e.signer_cn), shown(&e.publisher_dn),
-        shown(&hex::encode(&e.leaf_cert_sha256)), shown(&e.product_name),
-        shown(&e.file_version), e.motw_zone.map_or_else(|| "정보 없음".into(), |v| v.to_string())
+        concat!(
+            "대상  {}\r\n제조사  {}\r\n서명자  {}\r\n서명 상태  {} ({}, 0x{:08X})\r\n",
+            "제품  {}\r\n버전  {}\r\n\r\nSHA-256\r\n{}\r\n\r\nCI SHA-256\r\n{}\r\n",
+            "게시자  {}\r\n인증서 SHA-256  {}\r\nMOTW  {}"
+        ),
+        e.final_path,
+        shown(&e.company_name),
+        shown(&e.signer_cn),
+        if e.signature_trusted {
+            "유효"
+        } else {
+            "신뢰 확인 불가"
+        },
+        shown(&e.signature_source),
+        e.wintrust_status as u32,
+        shown(&e.product_name),
+        shown(&e.file_version),
+        hex::encode(&e.file_sha256),
+        shown(&hex::encode(&e.authenticode_sha256)),
+        shown(&e.publisher_dn),
+        shown(&hex::encode(&e.leaf_cert_sha256)),
+        e.motw_zone
+            .map_or_else(|| "정보 없음".into(), |v| v.to_string())
     );
     if e.msi_has_custom_actions {
         text.push_str("\r\n\r\nMSI Custom Action이 포함되어 있습니다. 서명되지 않은 바이너리 또는 스크립트는 WDAC UMCI에서 차단될 수 있습니다.\r\n");
@@ -235,6 +266,12 @@ struct Form {
     submit: HWND,
     dismiss: HWND,
     hint: HWND,
+    stage: HWND,
+    remaining: HWND,
+    copy_id: HWND,
+    fonts: style::Fonts,
+    contrast: std::cell::Cell<bool>,
+    compact: i32,
     consent: Option<Consent>,
     busy: super::Submission,
     scale: i32,
@@ -258,6 +295,12 @@ impl Form {
             submit: null_mut(),
             dismiss: null_mut(),
             hint: null_mut(),
+            stage: null_mut(),
+            remaining: null_mut(),
+            copy_id: null_mut(),
+            fonts: style::Fonts::default(),
+            contrast: std::cell::Cell::new(true),
+            compact: 0,
             busy: Default::default(),
             scale: dpi(),
         }
@@ -289,39 +332,117 @@ impl Form {
                 null(),
             )
         };
-        unsafe {
-            SendMessageW(
-                child,
-                WM_SETFONT,
-                GetStockObject(DEFAULT_GUI_FONT) as usize,
-                1,
-            )
-        };
+        unsafe { SendMessageW(child, WM_SETFONT, self.fonts.for_control(id), 1) };
         child
     }
 
     fn build(&mut self, window: HWND) {
-        let mut top = 12;
-        if let FormKind::Approvals(items) = &self.kind {
-            self.list = self.add(
-                window,
-                w!("LISTBOX"),
-                "",
-                WS_BORDER | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
-                [12, 12, 660, 114],
-                LIST,
-            );
-            for item in items {
-                let name = format!("{}  {}", state_name(&item.state), item.target_path);
-                unsafe { SendMessageW(self.list, LB_ADDSTRING, 0, wide(&name).as_ptr() as LPARAM) };
-            }
-            top = 136;
-        }
-        let height = match self.kind {
-            FormKind::Folder(_) => 65,
-            FormKind::Approvals(_) => 252,
-            _ => 236,
+        self.fonts = style::Fonts::new(self.scale);
+        self.contrast.set(style::high_contrast());
+        let (heading, intro) = match &self.kind {
+            FormKind::File(e) => (
+                "파일 정보 및 결재 요청",
+                if e.signature_trusted {
+                    "서명이 유효합니다. 아래에서 대상과 제조사를 확인한 뒤 신청하세요."
+                } else {
+                    "서명을 확인할 수 없습니다. 신청 전에 파일 출처와 대상을 확인하세요."
+                },
+            ),
+            FormKind::Folder(_) => (
+                "폴더 권한 요청",
+                "필요한 범위와 권한만 선택하세요. 처음에는 이 폴더만 선택됩니다.",
+            ),
+            FormKind::Consent { .. } => (
+                "권한 상승 확인",
+                "직접 요청한 작업인지 확인하고 경로, 서명자와 인자를 대조하세요.",
+            ),
+            FormKind::Approvals(_) => ("내 결재 요청 현황", self.detail.as_str()),
         };
+        self.add(
+            window,
+            w!("STATIC"),
+            "NAL",
+            SS_CENTER | SS_CENTERIMAGE,
+            [EDGE, 16, 54, 30],
+            BRAND,
+        );
+        self.add(
+            window,
+            w!("STATIC"),
+            heading,
+            SS_CENTERIMAGE,
+            [88, 14, WIDTH - 108, 34],
+            HEADING,
+        );
+        self.add(
+            window,
+            w!("STATIC"),
+            intro,
+            SS_NOPREFIX,
+            [EDGE, 55, FULL, 28],
+            INTRO,
+        );
+        let mut top = 86;
+        let height = match &self.kind {
+            FormKind::Folder(_) => 80,
+            FormKind::File(_) => 178,
+            FormKind::Consent { .. } => 214,
+            FormKind::Approvals(items) => {
+                self.list = self.add(
+                    window,
+                    w!("LISTBOX"),
+                    "",
+                    WS_BORDER
+                        | WS_TABSTOP
+                        | WS_VSCROLL
+                        | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+                    [EDGE, top, FULL, 108],
+                    LIST,
+                );
+                unsafe {
+                    SendMessageW(
+                        self.list,
+                        LB_SETITEMHEIGHT,
+                        0,
+                        (26 * self.scale / 96) as LPARAM,
+                    );
+                }
+                for a in items {
+                    let name = format!("  {}    ·    {}", state_name(&a.state), a.target_path);
+                    unsafe {
+                        SendMessageW(self.list, LB_ADDSTRING, 0, wide(&name).as_ptr() as LPARAM);
+                    }
+                }
+                top += 122;
+                self.stage = self.add(
+                    window,
+                    w!("STATIC"),
+                    "",
+                    SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX,
+                    [EDGE, top, 124, 30],
+                    STAGE,
+                );
+                self.remaining = self.add(
+                    window,
+                    w!("STATIC"),
+                    "",
+                    SS_CENTERIMAGE | SS_NOPREFIX,
+                    [158, top, WIDTH - 178, 30],
+                    SECONDARY,
+                );
+                top += 38;
+                self.hint = self.add(
+                    window,
+                    w!("STATIC"),
+                    "",
+                    SS_NOPREFIX,
+                    [EDGE, top, FULL, 28],
+                    INTRO,
+                );
+                top += 32;
+                162
+            }
+        } - self.compact;
         self.output = self.add(
             window,
             w!("EDIT"),
@@ -329,23 +450,20 @@ impl Form {
             WS_TABSTOP
                 | WS_BORDER
                 | WS_VSCROLL
-                | ES_MULTILINE as u32
-                | ES_READONLY as u32
-                | ES_AUTOVSCROLL as u32,
-            [12, top, 660, height],
-            0,
+                | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+            [EDGE, top, FULL, height],
+            style::EVIDENCE,
         );
-        top += height + 12;
+        self.inset_details();
+        top += height + 16;
         match self.kind {
             FormKind::File(ref e) => {
-                let is_msi = e.is_msi;
-                let runnable =
-                    is_msi || (e.is_pe && e.final_path.to_ascii_lowercase().ends_with(".exe"));
+                let runnable = e.is_pe && e.final_path.to_ascii_lowercase().ends_with(".exe");
                 self.label(window, "결재 종류", top);
                 self.preset = self.combo(
                     window,
                     top,
-                    if is_msi {
+                    if e.is_msi {
                         &["권한 상승 · MSI 설치", "실행 허용"]
                     } else if runnable {
                         &["권한 상승", "실행 허용", "권한 하강"]
@@ -353,21 +471,18 @@ impl Form {
                         &["실행 허용"]
                     },
                 );
-                top += 35;
-                self.label(window, "인자 (Windows 형식)", top);
-                self.args = self.input(window, "", top, 520);
-                top += 35;
-                self.reason_ttl(window, top, "0");
-                top += 70;
+                self.label(window, "인자 (Windows 형식)", top + ROW);
+                self.args = self.input(window, "", top + ROW, WIDTH - FIELD - EDGE);
+                self.reason_ttl(window, top + 2 * ROW, "0");
                 self.add(
                     window,
                     w!("BUTTON"),
                     "정보 복사",
                     WS_TABSTOP,
-                    [12, top, 135, 30],
+                    [EDGE, self.height() - FOOTER, 124, 36],
                     COPY,
                 );
-                self.action_buttons(window, top, "결재 요청 제출");
+                self.action_buttons(window, "결재 요청 제출");
             }
             FormKind::Folder(_) => {
                 self.label(window, "적용 범위", top);
@@ -376,7 +491,7 @@ impl Form {
                     w!("BUTTON"),
                     "이 폴더만",
                     WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON as u32,
-                    [154, top, 130, 26],
+                    [FIELD, top, 126, 30],
                     0,
                 );
                 self.add(
@@ -384,62 +499,69 @@ impl Form {
                     w!("BUTTON"),
                     "하위 폴더와 파일 포함",
                     BS_AUTORADIOBUTTON as u32,
-                    [286, top, 220, 26],
+                    [308, top, 254, 30],
                     0,
                 );
-                unsafe { SendMessageW(self.choice, BM_SETCHECK, 1, 0) };
-                top += 35;
-                self.label(window, "권한", top);
-                self.preset = self.combo(window, top, &["읽기", "수정"]);
-                top += 35;
+                unsafe {
+                    SendMessageW(self.choice, BM_SETCHECK, 1, 0);
+                }
+                self.label(window, "권한", top + ROW);
+                self.preset = self.combo(window, top + ROW, &["읽기", "수정"]);
                 self.coverage = self.add(
                     window,
                     w!("BUTTON"),
                     "회수할 수 없는 하위 항목 제외 허용",
                     WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-                    [152, top, 390, 26],
+                    [FIELD, top + 2 * ROW, 430, 30],
                     0,
                 );
-                top += 35;
-                self.reason_ttl(window, top, "28800");
-                top += 70;
-                self.action_buttons(window, top, "결재 요청 제출");
+                self.reason_ttl(window, top + 3 * ROW, "28800");
+                self.action_buttons(window, "결재 요청 제출");
             }
             FormKind::Consent { justification, .. } => {
                 if justification {
                     self.label(window, "상승 사유", top);
-                    self.reason = self.input(window, "", top, 520);
-                    top += 35;
+                    self.reason = self.input(window, "", top, WIDTH - FIELD - EDGE);
+                    top += ROW;
                 }
                 self.hint = self.add(
                     window,
                     w!("STATIC"),
                     CONSENT_GUIDE,
-                    0,
-                    [12, top, 660, 44],
-                    0,
+                    SS_NOPREFIX,
+                    [EDGE, top, FULL, 48],
+                    GUIDE,
                 );
-                self.action_buttons(window, top + 48, "승인");
+                self.action_buttons(window, "승인");
             }
             FormKind::Approvals(_) => {
-                self.action_buttons(window, top, "승인된 항목 실행");
+                self.copy_id = self.add(
+                    window,
+                    w!("BUTTON"),
+                    "지원번호 복사",
+                    WS_TABSTOP,
+                    [EDGE, self.height() - FOOTER, 144, 36],
+                    COPY_ID,
+                );
+                self.action_buttons(window, "승인된 항목 실행");
                 self.select_approval();
             }
         }
     }
 
-    fn action_buttons(&mut self, window: HWND, top: i32, label: &str) {
+    fn action_buttons(&mut self, window: HWND, label: &str) {
         let (submit_style, cancel_style) = if self.consent.is_some() {
             (BS_PUSHBUTTON, BS_DEFPUSHBUTTON)
         } else {
             (BS_DEFPUSHBUTTON, BS_PUSHBUTTON)
         };
+        let top = self.height() - FOOTER;
         self.submit = self.add(
             window,
             w!("BUTTON"),
             label,
             WS_TABSTOP | submit_style as u32,
-            [405, top, 160, 30],
+            [WIDTH - EDGE - 290, top, 168, 36],
             SUBMIT,
         );
         self.dismiss = self.add(
@@ -447,24 +569,64 @@ impl Form {
             w!("BUTTON"),
             "닫기 / 취소",
             WS_TABSTOP | cancel_style as u32,
-            [573, top, 99, 30],
+            [WIDTH - EDGE - 112, top, 112, 36],
             CANCEL,
         );
     }
 
-    fn label(&self, window: HWND, label: &str, top: i32) {
-        self.add(window, w!("STATIC"), label, 0, [12, top + 4, 140, 25], 0);
+    fn label(&self, window: HWND, text: &str, top: i32) {
+        self.add(
+            window,
+            w!("STATIC"),
+            text,
+            SS_CENTERIMAGE,
+            [EDGE, top, FIELD - EDGE - 6, 30],
+            0,
+        );
+    }
+
+    fn inset_details(&self) {
+        let mut rect = RECT::default();
+        unsafe {
+            if GetClientRect(self.output, &mut rect) != 0 {
+                let pad = (10 * self.scale / 96).min(rect.bottom / 8);
+                rect.left += pad;
+                rect.right -= pad;
+                rect.top += pad;
+                rect.bottom -= pad;
+                SendMessageW(
+                    self.output,
+                    EM_SETRECTNP,
+                    0,
+                    (&rect as *const RECT) as LPARAM,
+                );
+            }
+        }
+    }
+
+    fn pad(&self, child: HWND) {
+        let margin = 8 * self.scale / 96;
+        unsafe {
+            SendMessageW(
+                child,
+                EM_SETMARGINS,
+                (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
+                (margin | (margin << 16)) as isize,
+            );
+        }
     }
 
     fn input(&self, window: HWND, text: &str, top: i32, width: i32) -> HWND {
-        self.add(
+        let edit = self.add(
             window,
             w!("EDIT"),
             text,
             WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
-            [152, top, width, 26],
+            [FIELD, top, width, 30],
             0,
-        )
+        );
+        self.pad(edit);
+        edit
     }
 
     fn combo(&self, window: HWND, top: i32, items: &[&str]) -> HWND {
@@ -473,21 +635,37 @@ impl Form {
             w!("COMBOBOX"),
             "",
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
-            [152, top, 300, 150],
+            [FIELD, top, 310, 170],
             0,
         );
         for item in items {
-            unsafe { SendMessageW(combo, CB_ADDSTRING, 0, wide(item).as_ptr() as LPARAM) };
+            unsafe {
+                SendMessageW(combo, CB_ADDSTRING, 0, wide(item).as_ptr() as LPARAM);
+            }
         }
-        unsafe { SendMessageW(combo, CB_SETCURSEL, 0, 0) };
+        unsafe {
+            SendMessageW(combo, CB_SETCURSEL, 0, 0);
+        }
         combo
     }
 
     fn reason_ttl(&mut self, window: HWND, top: i32, default: &str) {
-        self.label(window, "사유", top);
-        self.reason = self.input(window, "", top, 520);
-        self.label(window, "요청 기간 (초)", top + 35);
-        self.ttl = self.input(window, default, top + 35, 130);
+        self.label(window, "사유 (필수)", top);
+        self.reason = self.input(window, "", top, WIDTH - FIELD - EDGE);
+        self.label(window, "요청 기간 (초)", top + ROW);
+        self.ttl = self.input(window, default, top + ROW, 110);
+        self.add(
+            window,
+            w!("STATIC"),
+            if default == "0" {
+                "0을 입력하면 정책 기본값을 사용합니다."
+            } else {
+                "기본 요청 기간은 8시간입니다."
+            },
+            SS_CENTERIMAGE,
+            [FIELD + 124, top + ROW, 354, 30],
+            SECONDARY,
+        );
     }
 
     fn approval(&self) -> Option<&UserApprovalSummary> {
@@ -502,13 +680,58 @@ impl Form {
 
     fn select_approval(&self) {
         let item = self.approval();
-        let details = item.map_or_else(|| self.detail.clone(), |a| format!(
-            "지원번호  {}\r\n{}\r\n{} · {}\r\n{}\r\n템플릿  {}\r\n만료까지  {}\r\n남은 실행 횟수  {}\r\n\r\n승인 인자\r\n{}",
-            a.request_id,a.target_path, state_name(&a.state), next_step(&a.state),a.decision_note, a.template_id.as_deref().unwrap_or("-"),
-            a.expires_at.map_or_else(|| "-".into(), |time| format!("약 {}초 (PC 시계 기준)",time.saturating_sub(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64).max(0))), a.remaining_uses, argument_text(&a.approved_args)
-        ));
+        let (stage, remaining, guide, details) = if let Some(a) = item {
+            let remaining = match (a.state.as_str(), a.expires_at) {
+                ("approved_grant", Some(time)) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    format!(
+                        "남은 실행 횟수 {}회    ·    선택 시 만료까지 약 {}초 (PC 기준)",
+                        a.remaining_uses,
+                        time.saturating_sub(now).max(0)
+                    )
+                }
+                ("approved_grant", None) => format!(
+                    "남은 실행 횟수 {}회    ·    만료 시각 미확인",
+                    a.remaining_uses
+                ),
+                _ => format!("지원번호  {}", a.request_id),
+            };
+            let guide = if a.state == "approved_grant" && !runnable_grant(a) {
+                "실행할 수 있는 권한이 없습니다. 지원번호로 상태를 확인하세요."
+            } else {
+                next_step(&a.state)
+            };
+            (
+                state_name(&a.state),
+                remaining,
+                guide,
+                format!(
+                    "지원번호  {}\r\n대상  {}\r\n\r\n처리 내용  {}\r\n템플릿  {}\r\n승인 인자  {}",
+                    a.request_id,
+                    a.target_path,
+                    shown(&a.decision_note),
+                    a.template_id.as_deref().unwrap_or("-"),
+                    argument_text(&a.approved_args)
+                ),
+            )
+        } else {
+            (
+                "선택 전",
+                String::new(),
+                "요청을 선택하면 처리 내용과 지원번호가 표시됩니다.",
+                String::new(),
+            )
+        };
         unsafe {
+            SetWindowTextW(self.stage, wide(stage).as_ptr());
+            SetWindowTextW(self.remaining, wide(&remaining).as_ptr());
+            SetWindowTextW(self.hint, wide(guide).as_ptr());
             SetWindowTextW(self.output, wide(&details).as_ptr());
+            SetWindowTextW(self.copy_id, wide("지원번호 복사").as_ptr());
+            EnableWindow(self.copy_id, item.is_some() as i32);
             EnableWindow(self.submit, item.is_some_and(runnable_grant) as i32);
         }
     }
@@ -747,7 +970,7 @@ fn next_step(state: &str) -> &'static str {
     match state {
         "queued_offline" => "연결되면 자동 전송됩니다. 중복 신청하지 마세요.",
         "pending" => "담당자가 검토 중입니다. 잠시 후 내 결재 요청을 다시 여세요.",
-        "approved_grant" => "대상과 인자를 확인하고 아래 실행 버튼을 누르세요.",
+        "approved_grant" => "대상과 인자를 확인한 뒤 필요한 경우에만 실행하세요.",
         "published" => "이 PC에서 적용을 확인할 때까지 기다리세요.",
         "rejected" => "아래 사유를 확인하고 필요한 범위로 다시 신청하세요.",
         "expired" => "필요한 경우 새로 신청하세요.",
@@ -783,7 +1006,7 @@ fn approvals() -> Result<()> {
     } else if state.my_approvals.is_empty() {
         "접수된 결재 요청이 없습니다."
     } else {
-        "조회할 요청을 선택하세요."
+        "목록에서 요청을 선택하면 진행 상황과 다음 단계를 볼 수 있습니다."
     };
     form(Form::new(
         if state.server_online {
@@ -819,7 +1042,7 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
         let mut bounds = windows_sys::Win32::Foundation::RECT {
             left: 0,
             top: 0,
-            right: 684 * form.scale / 96,
+            right: WIDTH * form.scale / 96,
             bottom: form.height() * form.scale / 96,
         };
         unsafe {
@@ -832,34 +1055,21 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
         sizing.ptMaxTrackSize.y = sizing.ptMinTrackSize.y;
         return 0;
     }
-    if message_id == WM_SIZE && w != SIZE_MINIMIZED as usize && !state.is_null() {
-        let form = unsafe { &*state };
-        for control in [form.output, form.list, form.reason, form.args] {
-            if control.is_null() {
-                continue;
+    if !state.is_null() {
+        match message_id {
+            WM_CTLCOLORSTATIC => {
+                return style::colors(w as _, l as HWND, unsafe { (*state).contrast.get() });
             }
-            unsafe {
-                let mut rect = windows_sys::Win32::Foundation::RECT::default();
-
-                if GetWindowRect(control, &mut rect) != 0 {
-                    let inset = if control == form.args || control == form.reason {
-                        164
-                    } else {
-                        24
-                    };
-                    SetWindowPos(
-                        control,
-                        null_mut(),
-                        0,
-                        0,
-                        ((l as i32) & 65535) - inset * form.scale / 96,
-                        rect.bottom - rect.top,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => unsafe {
+                (*state).contrast.set(style::high_contrast());
+                InvalidateRect(window, null(), 1);
+            },
+            WM_SIZE if w != SIZE_MINIMIZED as usize => {
+                unsafe { &*state }.resize(l as i32 & 65535);
+                return 0;
             }
+            _ => {}
         }
-        return 0;
     }
     let command = w as u16;
     if matches!(
@@ -899,7 +1109,9 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
             }
         }
     }
-    if message_id == WM_COMMAND && !matches!(command, SUBMIT | 1 | CANCEL | 2 | COPY | LIST) {
+    if message_id == WM_COMMAND
+        && !matches!(command, SUBMIT | 1 | CANCEL | 2 | COPY | COPY_ID | LIST)
+    {
         return 0;
     }
     if matches!(message_id, WM_COMMAND | WM_CLOSE | WM_DESTROY) {
@@ -944,9 +1156,21 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
                     CANCEL | 2 => {
                         unsafe { DestroyWindow(window) };
                     }
-                    COPY => {
-                        if let Err(error) = copy_to_clipboard(window, &form.detail) {
+                    COPY | COPY_ID => {
+                        let text = if command == COPY_ID {
+                            let Some(a) = form.approval() else {
+                                return 0;
+                            };
+                            &a.request_id
+                        } else {
+                            &form.detail
+                        };
+                        if let Err(error) = copy_to_clipboard(window, text) {
                             message(&format!("{error:#}"), true);
+                        } else if command == COPY_ID {
+                            unsafe {
+                                SetWindowTextW(form.copy_id, wide("복사 완료").as_ptr());
+                            }
                         }
                     }
                     LIST if (w >> 16) == LBN_SELCHANGE as usize => form.select_approval(),
@@ -971,11 +1195,90 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
 const FORM_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
 impl Form {
     fn height(&self) -> i32 {
-        match self.kind {
-            FormKind::File(_) => 445,
-            FormKind::Folder(_) => 315,
-            FormKind::Consent { .. } => 395,
-            FormKind::Approvals(_) => 485,
+        (match self.kind {
+            FormKind::File(_) => 500,
+            FormKind::Folder(_) => 442,
+            FormKind::Consent { justification, .. } => 432 + if justification { ROW } else { 0 },
+            FormKind::Approvals(_) => 512,
+        }) - self.compact
+    }
+
+    // On short desktops, shrink only the scrollable details pane. The footer,
+    // fields and default cancel button must stay on screen.
+    fn fit(&mut self) {
+        let mut area = RECT::default();
+        let mut frame = RECT::default();
+        unsafe {
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0) == 0
+                || AdjustWindowRectEx(&mut frame, FORM_STYLE, 0, WS_EX_CONTROLPARENT) == 0
+            {
+                return;
+            }
+        }
+        let available = (area.bottom - area.top - (frame.bottom - frame.top)) * 96 / self.scale;
+        let limit = match self.kind {
+            FormKind::Folder(_) => 40,
+            FormKind::Consent { .. } => 124,
+            _ => 105,
+        };
+        self.compact = (self.height() + 8 - available).clamp(0, limit);
+    }
+
+    fn resize(&self, width: i32) {
+        let unit = |value: i32| value * self.scale / 96;
+        for control in [
+            self.output,
+            self.list,
+            self.reason,
+            self.args,
+            self.submit,
+            self.dismiss,
+        ] {
+            if control.is_null() {
+                continue;
+            }
+            unsafe {
+                let mut rect = RECT::default();
+                if GetWindowRect(control, &mut rect) == 0 {
+                    continue;
+                }
+                let anchor = if control == self.submit {
+                    Some(290)
+                } else if control == self.dismiss {
+                    Some(112)
+                } else {
+                    None
+                };
+                if let Some(right) = anchor {
+                    SetWindowPos(
+                        control,
+                        null_mut(),
+                        width - unit(EDGE + right),
+                        unit(self.height() - FOOTER),
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                } else {
+                    let x = if control == self.reason || control == self.args {
+                        FIELD
+                    } else {
+                        EDGE
+                    };
+                    SetWindowPos(
+                        control,
+                        null_mut(),
+                        0,
+                        0,
+                        width - unit(EDGE) - unit(x),
+                        rect.bottom - rect.top,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    if control == self.output {
+                        self.inset_details();
+                    }
+                }
+            }
         }
     }
 }
@@ -986,11 +1289,12 @@ fn form(mut form: Form) -> Result<()> {
 }
 
 fn show_form(form: &mut Form) -> Result<HWND> {
+    form.fit();
     let height = form.height();
     let mut bounds = windows_sys::Win32::Foundation::RECT {
         left: 0,
         top: 0,
-        right: 684 * form.scale / 96,
+        right: WIDTH * form.scale / 96,
         bottom: height * form.scale / 96,
     };
     let style = FORM_STYLE;
@@ -1084,9 +1388,9 @@ fn create_window(
         lpfnWndProc: proc,
         hInstance: instance,
         lpszClassName: class,
-        hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+        hIcon: unsafe { LoadIconW(null_mut(), IDI_SHIELD) },
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
-        hbrBackground: (windows_sys::Win32::Graphics::Gdi::COLOR_BTNFACE + 1) as _,
+        hbrBackground: (COLOR_WINDOW + 1) as _,
         ..Default::default()
     };
     ensure!(
@@ -1157,10 +1461,69 @@ fn dispatch(dialog: HWND, msg: &MSG) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TrayLabel {
+    server_online: bool,
+    applied_bundle_version: u64,
+    enforce_mode: bool,
+}
 #[derive(Default)]
 struct Tray {
     explorer_message: u32,
-    status: Option<UserTrayState>,
+    status: Option<TrayLabel>,
+    icon_ready: std::cell::Cell<bool>,
+    approvals: std::collections::HashSet<(String, String)>,
+    blocks: Vec<wire::v2::UserBlockNotice>,
+}
+
+impl Tray {
+    // Keep only notification keys, not paths, arguments, notes or grant IDs
+    // from the approval history. First contact and reconnection are baselines.
+    fn update(&mut self, next: Option<UserTrayState>, mut emit: impl FnMut(&str, &str)) -> bool {
+        let old = self.status;
+        self.status = next.map(|s| {
+            let mut keys = std::collections::HashSet::new();
+            for a in s.my_approvals {
+                if !matches!(
+                    a.state.as_str(),
+                    "approved_grant" | "rejected" | "published" | "applied"
+                ) {
+                    continue;
+                }
+                let key = (a.request_id, a.state);
+                if old.is_some() && !self.approvals.contains(&key) {
+                    emit(
+                        state_name(&key.1),
+                        if a.decision_note.is_empty() {
+                            &a.target_path
+                        } else {
+                            &a.decision_note
+                        },
+                    );
+                }
+                keys.insert(key);
+            }
+            self.approvals = keys;
+            if old.is_some() {
+                for b in &s.recent_blocks {
+                    if !self.blocks.contains(b) {
+                        emit("실행이 차단되었습니다", &b.path);
+                    }
+                }
+            }
+            self.blocks = s.recent_blocks;
+            TrayLabel {
+                server_online: s.server_online,
+                applied_bundle_version: s.applied_bundle_version,
+                enforce_mode: s.enforce_mode,
+            }
+        });
+        if self.status.is_none() && old.is_some() {
+            self.approvals = Default::default();
+            self.blocks = Vec::new();
+        }
+        old != self.status
+    }
 }
 
 fn tray() -> Result<()> {
@@ -1176,7 +1539,7 @@ fn tray() -> Result<()> {
     }
     let mut tray = Tray {
         explorer_message: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
-        status: None,
+        ..Default::default()
     };
     let window = create_window(
         w!("NalTray"),
@@ -1187,7 +1550,7 @@ fn tray() -> Result<()> {
         (0, 0),
         (&mut tray as *mut Tray).cast(),
     )?;
-    icon(window, NIM_ADD, None);
+    tray.icon_ready.set(icon(window, NIM_ADD, None));
     refresh(window, &mut tray);
     unsafe { SetTimer(window, 1, 20_000, None) };
     message_loop(null_mut());
@@ -1214,13 +1577,14 @@ extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -
         };
         match message {
             message if message == tray.explorer_message => {
-                icon(window, NIM_ADD, tray.status.as_ref());
+                tray.icon_ready
+                    .set(icon(window, NIM_ADD, tray.status.as_ref()));
                 return 0;
             }
             CALLBACK => {
                 match l as u16 as u32 {
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
-                        let status = tray.status.clone();
+                        let status = tray.status;
                         popup(window, status.as_ref());
                     }
                     WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT => open_approvals(),
@@ -1255,7 +1619,7 @@ fn put_label(buf: &mut [u16], text: &str) {
     }
 }
 
-fn status_text(state: Option<&UserTrayState>) -> String {
+fn status_text(state: Option<&TrayLabel>) -> String {
     let Some(state) = state else {
         return "NAL · 브로커 연결 끊김".into();
     };
@@ -1275,18 +1639,30 @@ fn status_text(state: Option<&UserTrayState>) -> String {
     )
 }
 
-fn icon(window: HWND, op: u32, state: Option<&UserTrayState>) {
+fn icon(window: HWND, op: u32, state: Option<&TrayLabel>) -> bool {
     let mut data = data(window);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = CALLBACK;
-    data.hIcon = unsafe { LoadIconW(null_mut(), IDI_INFORMATION) };
+    data.hIcon = unsafe {
+        LoadIconW(
+            null_mut(),
+            if state.is_some_and(|s| s.server_online) {
+                IDI_SHIELD
+            } else {
+                IDI_WARNING
+            },
+        )
+    };
     put_label(&mut data.szTip, &status_text(state));
     unsafe {
-        Shell_NotifyIconW(op, &data);
+        if Shell_NotifyIconW(op, &data) == 0 {
+            return false;
+        }
         if op == NIM_ADD {
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             Shell_NotifyIconW(NIM_SETVERSION, &data);
         }
+        true
     }
 }
 
@@ -1304,38 +1680,17 @@ fn refresh(window: HWND, tray: &mut Tray) {
     let next = client::call(&request, Duration::from_secs(1))
         .ok()
         .and_then(|reply| reply.tray_state);
-    if let (Some(previous), Some(current)) = (&tray.status, &next) {
-        for a in &current.my_approvals {
-            if matches!(
-                a.state.as_str(),
-                "approved_grant" | "rejected" | "published" | "applied"
-            ) && !previous
-                .my_approvals
-                .iter()
-                .any(|old| old.request_id == a.request_id && old.state == a.state)
-            {
-                notify(
-                    window,
-                    state_name(&a.state),
-                    &if a.decision_note.is_empty() {
-                        a.target_path.clone()
-                    } else {
-                        a.decision_note.clone()
-                    },
-                );
-            }
-        }
-        for block in &current.recent_blocks {
-            if !previous.recent_blocks.contains(block) {
-                notify(window, "실행이 차단되었습니다", &block.path);
-            }
-        }
+    let changed = tray.update(next, |title, body| notify(window, title, body));
+    if !tray.icon_ready.get() {
+        tray.icon_ready
+            .set(icon(window, NIM_ADD, tray.status.as_ref()));
+    } else if changed {
+        tray.icon_ready
+            .set(icon(window, NIM_MODIFY, tray.status.as_ref()));
     }
-    tray.status = next;
-    icon(window, NIM_MODIFY, tray.status.as_ref());
 }
 
-fn popup(window: HWND, state: Option<&UserTrayState>) {
+fn popup(window: HWND, state: Option<&TrayLabel>) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
