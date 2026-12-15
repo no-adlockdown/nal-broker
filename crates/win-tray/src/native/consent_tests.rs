@@ -252,7 +252,7 @@ fn consent_window() -> Result<()> {
     for kind in [
         FormKind::File(FileEvidence::default()),
         FormKind::Folder(FileEvidence::default()),
-        FormKind::Approvals(vec![]),
+        FormKind::Approvals(vec![UserApprovalSummary::default()]),
     ] {
         ATTEMPTS.set(0);
         let mut f = Form::new("시험", String::new(), kind);
@@ -407,6 +407,50 @@ fn tray_refresh_only_updates_changed_labels_and_notices() {
             ("실행이 차단되었습니다".into(), "File 2".into()),
         ]
     );
+}
+
+// No visible disabled execution path when there are no requests. Offline
+// remains distinguishable from an empty response from the server.
+#[test]
+#[ignore = "requires an isolated interactive Windows desktop"]
+fn empty_inbox() -> Result<()> {
+    let _desktop = DESKTOP.lock().unwrap();
+    unsafe {
+        SetProcessDPIAware();
+    }
+    for (name, online, keycode) in [
+        ("empty", true, VK_RETURN),
+        ("empty-offline", false, VK_ESCAPE),
+    ] {
+        let intro = inbox_intro(online, true);
+        assert_eq!(intro.contains("서버 연결 끊김"), !online);
+        ATTEMPTS.set(0);
+        let mut f = Form::new(
+            "내 결재 요청 현황",
+            intro.into(),
+            FormKind::Approvals(vec![]),
+        );
+        let w = show_form(&mut f)?;
+        pump(w);
+        assert!(f.list.is_null() && f.submit.is_null() && f.copy_id.is_null());
+        assert_eq!(f.text(f.status), "요청 0건");
+        assert!(f.text(f.output).contains("파일 정보 확인 및 승인 요청"));
+        assert!(f.text(f.output).contains("폴더 권한 요청"));
+        unsafe {
+            assert_eq!(f.text(GetDlgItem(w, INTRO as i32)), intro);
+            assert_eq!(GetFocus(), f.dismiss);
+            assert_eq!(
+                GetWindowLongW(f.dismiss, GWL_STYLE) & BS_TYPEMASK,
+                BS_DEFPUSHBUTTON
+            );
+            capture(w, name)?;
+            key(w, keycode, false);
+            assert_eq!(IsWindow(w), 0);
+            assert_ne!(UnregisterClassW(w!("NalForm"), GetModuleHandleW(null())), 0);
+        }
+        assert_eq!(ATTEMPTS.get(), 0);
+    }
+    Ok(())
 }
 
 // The forms use fixture data and are closed with Esc.
