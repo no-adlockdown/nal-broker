@@ -3,6 +3,9 @@
 #[cfg(windows)]
 mod native;
 
+#[cfg(any(windows, test))]
+mod consent;
+
 #[cfg(windows)]
 fn main() {
     if let Err(error) = native::run() {

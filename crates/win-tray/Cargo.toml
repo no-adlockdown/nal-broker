@@ -22,3 +22,6 @@ windows-sys = { version = "0.61", features = [
 [[bin]]
 name = "nal-tray"
 path = "src/main.rs"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_Xps"] }
