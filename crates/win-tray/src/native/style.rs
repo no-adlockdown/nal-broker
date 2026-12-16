@@ -102,16 +102,19 @@ pub(super) fn high_contrast() -> bool {
     }
 }
 
-const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+pub(super) const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | g << 8 | b << 16
 }
 
-const INK: u32 = rgb(0, 0, 0);
-const BODY: u32 = rgb(68, 68, 68);
-const ACCENT: u32 = rgb(255, 227, 0);
-const SOFT: u32 = rgb(247, 247, 247);
-const LINE: u32 = rgb(230, 230, 230);
-const WHITE: u32 = rgb(255, 255, 255);
+pub(super) const INK: u32 = rgb(0, 0, 0);
+pub(super) const BODY: u32 = rgb(68, 68, 68);
+pub(super) const ACCENT: u32 = rgb(255, 227, 0);
+pub(super) const SOFT: u32 = rgb(247, 247, 247);
+pub(super) const LINE: u32 = rgb(230, 230, 230);
+pub(super) const WHITE: u32 = rgb(255, 255, 255);
+
+pub(super) const SUCCESS: (u32, u32) = (rgb(8, 105, 73), rgb(235, 247, 241));
+pub(super) const WARNING: (u32, u32) = (rgb(146, 52, 22), rgb(255, 241, 231));
 
 pub(super) fn colors(dc: HDC, child: HWND, contrast: bool) -> LRESULT {
     unsafe {
@@ -125,8 +128,8 @@ pub(super) fn colors(dc: HDC, child: HWND, contrast: bool) -> LRESULT {
                 HEADING => (INK, system.1),
                 INTRO | SECONDARY | GUIDE => (BODY, system.1),
                 STAGE | EVIDENCE => (INK, SOFT),
-                SIGNED => (rgb(8, 105, 73), rgb(235, 247, 241)),
-                CAUTION => (rgb(146, 52, 22), rgb(255, 241, 231)),
+                SIGNED => SUCCESS,
+                CAUTION => WARNING,
                 DIVIDER => (system.0, LINE),
                 _ => system,
             }

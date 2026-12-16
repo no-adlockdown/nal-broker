@@ -426,7 +426,7 @@ fn empty_inbox() -> Result<()> {
         assert_eq!(intro.contains("서버 연결 끊김"), !online);
         ATTEMPTS.set(0);
         let mut f = Form::new(
-            "내 결재 요청 현황",
+            inbox_title(online),
             intro.into(),
             FormKind::Approvals(vec![]),
         );
@@ -492,6 +492,7 @@ fn request_windows() -> Result<()> {
     };
     let pending = UserApprovalSummary {
         request_id: "DEMO-041".into(),
+        kind: ApprovalKind::ApprovalAllowExec as i32,
         target_path: r"C:\Apps\Report.exe".into(),
         state: "pending".into(),
         ..Default::default()
@@ -521,7 +522,7 @@ fn request_windows() -> Result<()> {
             "approvals",
             Form::new(
                 "내 결재 요청 현황",
-                "목록에서 요청을 선택하면 진행 상황과 다음 단계를 볼 수 있습니다.".into(),
+                inbox_intro(true, false).into(),
                 FormKind::Approvals(items.clone()),
             ),
         ),
@@ -529,7 +530,7 @@ fn request_windows() -> Result<()> {
             "scaled-approvals",
             Form::new(
                 "내 결재 요청 현황",
-                "목록에서 요청을 선택하면 진행 상황과 다음 단계를 볼 수 있습니다.".into(),
+                inbox_intro(true, false).into(),
                 FormKind::Approvals(items),
             ),
         ),
@@ -575,7 +576,7 @@ fn request_windows() -> Result<()> {
                         if runnable {
                             "남은 실행 횟수 1회    ·    만료 시각 미확인"
                         } else {
-                            "지원번호  DEMO-041"
+                            "실행 허용 요청"
                         }
                     );
                     assert!(f.text(f.output).contains(if runnable {
@@ -638,6 +639,115 @@ fn request_windows() -> Result<()> {
             assert!(rect(f.output).bottom < rect(f.submit).top);
             key(window, VK_ESCAPE, false);
             assert_eq!(IsWindow(window), 0);
+            assert_ne!(UnregisterClassW(w!("NalForm"), GetModuleHandleW(null())), 0);
+        }
+    }
+    Ok(())
+}
+
+// The real native list owns navigation. No broker call, clipboard write or
+// elevation occurs. Use identical names to catch an index/path mix-up.
+#[test]
+#[ignore = "requires an isolated interactive Windows desktop"]
+fn inbox_navigation() -> Result<()> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_END, VK_HOME};
+    let _desktop = DESKTOP.lock().unwrap();
+    unsafe {
+        SetProcessDPIAware();
+    }
+    let example = |id: &str, state: &str, path: &str| UserApprovalSummary {
+        request_id: id.into(),
+        decision_note: "\r\n실행 정보 없음".into(),
+        kind: if path.ends_with('\\') {
+            ApprovalKind::ApprovalAclGrant as i32
+        } else {
+            ApprovalKind::ApprovalAllowExec as i32
+        },
+        target_path: path.into(),
+        state: state.into(),
+        ..Default::default()
+    };
+    let mut approved = example("DEMO-042", "approved_grant", r"C:\Apps\Inventory.exe");
+    approved.remaining_uses = 1;
+    approved.grant_id = Some("example".into());
+    let mut rejected = example("DEMO-040", "rejected", r"C:\Reports\Archive\");
+    rejected.decision_note = "필요한 폴더와 작업 목적을 적어 주세요.".into();
+    let long = format!(r"C:\{}매출 & 정산.xlsx", "월별 자료\\".repeat(25));
+    let items = vec![
+        approved,
+        example("DEMO-041", "pending", r"C:\Tools\Inventory.exe"),
+        rejected,
+        example("DEMO-039", "consumed", &long),
+    ];
+    for (online, rows) in [
+        (true, items),
+        (
+            false,
+            vec![example(
+                "DEMO-043",
+                "queued_offline",
+                r"C:\Reports\Export.exe",
+            )],
+        ),
+    ] {
+        let mut f = Form::new(
+            inbox_title(online),
+            inbox_intro(online, false).into(),
+            FormKind::Approvals(rows.clone()),
+        );
+        let w = show_form(&mut f)?;
+        pump(w);
+        unsafe {
+            assert_eq!(GetFocus(), f.list);
+            assert_eq!(SendMessageW(f.list, LB_GETCOUNT, 0, 0), rows.len() as isize);
+            assert!(f.approval().is_none());
+            assert_eq!(IsWindowEnabled(f.submit), 0);
+            for (i, a) in rows.iter().enumerate() {
+                let n = SendMessageW(f.list, LB_GETTEXTLEN, i, 0);
+                assert!(n > 0);
+                let mut label = vec![0u16; n as usize + 1];
+                let len = SendMessageW(f.list, LB_GETTEXT, i, label.as_mut_ptr() as LPARAM);
+                assert_eq!(len, n);
+                let text = String::from_utf16_lossy(&label[..n as usize]);
+                assert!(text.contains(&a.request_id) && text.contains(&a.target_path));
+                assert!(text.contains(state_name(&a.state)));
+            }
+            let select = |keycode, index: usize| {
+                key(w, keycode, false);
+                let expected = &rows[index];
+                assert_eq!(f.approval().unwrap().request_id, expected.request_id);
+                assert!(f.text(f.output).contains(&expected.target_path));
+                assert_eq!(f.text(f.stage), state_name(&expected.state));
+                assert_eq!(IsWindowEnabled(f.submit) != 0, online && index == 0);
+                assert_ne!(IsWindowEnabled(f.copy_id), 0);
+            };
+            select(VK_HOME, 0);
+            if online {
+                select(VK_DOWN, 1);
+                capture(w, "pending")?;
+                select(VK_DOWN, 2);
+                assert!(f.text(f.output).contains("작업 목적"));
+                capture(w, "rejected")?;
+                select(VK_END, 3);
+                assert!(SendMessageW(f.list, LB_GETTOPINDEX, 0, 0) > 0);
+                capture(w, "long-path")?;
+                select(VK_HOME, 0);
+                f.contrast.set(true);
+                InvalidateRect(f.list, null(), 1);
+                pump(w);
+                capture(w, "contrast-branch")?;
+                key(w, VK_TAB, false);
+                assert_eq!(GetFocus(), f.output);
+            } else {
+                assert_eq!(f.inbox_rows, 1);
+                assert!(f.text(f.hint).contains("자동 전송"));
+                assert!(!f.text(f.output).contains("승인 인자"));
+                assert!(!f.text(f.output).contains("실행 정보 없음"));
+                assert!(f.text(f.remaining).contains("실행 허용"));
+                capture(w, "queued")?;
+            }
+            key(w, VK_ESCAPE, false);
+            assert_eq!(IsWindow(w), 0);
             assert_ne!(UnregisterClassW(w!("NalForm"), GetModuleHandleW(null())), 0);
         }
     }

@@ -1,3 +1,4 @@
+mod inbox;
 mod style;
 use super::consent::{Action, Consent};
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -292,6 +293,7 @@ struct Form {
     fonts: style::Fonts,
     contrast: std::cell::Cell<bool>,
     compact: i32,
+    inbox_rows: i32,
     consent: Option<Consent>,
     busy: super::Submission,
     scale: i32,
@@ -303,6 +305,10 @@ impl Form {
             title,
             detail,
             consent: matches!(kind, FormKind::Consent { .. }).then(|| Consent::new(Instant::now())),
+            inbox_rows: match &kind {
+                FormKind::Approvals(items) => items.len().min(3) as i32,
+                _ => 0,
+            },
             kind,
             output: null_mut(),
             reason: null_mut(),
@@ -469,33 +475,23 @@ impl Form {
             FormKind::File(_) => 184,
             FormKind::Consent { .. } => 206,
             FormKind::Approvals(items) => {
+                let rows_height = self.inbox_rows * inbox::ROW_HEIGHT;
                 self.list = self.add(
                     window,
                     w!("LISTBOX"),
                     "",
-                    WS_BORDER
-                        | WS_TABSTOP
+                    WS_TABSTOP
                         | WS_VSCROLL
-                        | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_USETABSTOPS) as u32,
-                    [EDGE, top, FULL, 108],
+                        | (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT)
+                            as u32,
+                    [EDGE, top, FULL, rows_height],
                     LIST,
                 );
-                unsafe {
-                    SendMessageW(
-                        self.list,
-                        LB_SETITEMHEIGHT,
-                        0,
-                        (26 * self.scale / 96) as LPARAM,
-                    );
+                if self.list.is_null() || !inbox::populate(self.list, self.scale, items) {
+                    // A missing row would make the next index refer to a different request.
+                    return;
                 }
-                set_columns(self.list, LB_SETTABSTOPS);
-                for a in items {
-                    let name = format!("  {}\t{}", state_name(&a.state), a.target_path);
-                    unsafe {
-                        SendMessageW(self.list, LB_ADDSTRING, 0, wide(&name).as_ptr() as LPARAM);
-                    }
-                }
-                top += 122;
+                top += rows_height + 14;
                 self.stage = self.add(
                     window,
                     w!("STATIC"),
@@ -789,31 +785,38 @@ impl Form {
                     "남은 실행 횟수 {}회    ·    만료 시각 미확인",
                     a.remaining_uses
                 ),
-                _ => format!("지원번호  {}", a.request_id),
+                _ => match ApprovalKind::try_from(a.kind) {
+                    Ok(ApprovalKind::ApprovalElevate) => "권한 상승 요청".into(),
+                    Ok(ApprovalKind::ApprovalDropRights) => "권한 하강 요청".into(),
+                    Ok(ApprovalKind::ApprovalAllowExec) => "실행 허용 요청".into(),
+                    Ok(ApprovalKind::ApprovalAclGrant) => "폴더 권한 요청".into(),
+                    _ => String::new(),
+                },
             };
             let guide = if a.state == "approved_grant" && !runnable_grant(a) {
                 "실행할 수 있는 권한이 없습니다. 지원번호로 상태를 확인하세요."
             } else {
                 next_step(&a.state)
             };
-            (
-                state_name(&a.state),
-                remaining,
-                guide,
-                format!(
-                    "지원번호\t{}\r\n대상 경로\t{}\r\n\r\n처리 내용\t{}\r\n템플릿\t{}\r\n승인 인자\t{}",
-                    a.request_id,
-                    a.target_path,
-                    shown(&a.decision_note),
-                    a.template_id.as_deref().unwrap_or("-"),
+            let mut details = format!("지원번호\t{}\r\n대상 경로\t{}", a.request_id, a.target_path);
+            if !inbox::waiting(a) && !a.decision_note.trim().is_empty() {
+                details.push_str(&format!("\r\n\r\n처리 내용\t{}", a.decision_note.trim()));
+            }
+            if a.state == "approved_grant" || !a.approved_args.is_empty() {
+                details.push_str(&format!(
+                    "\r\n승인 인자\t{}",
                     argument_text(&a.approved_args)
-                ),
-            )
+                ));
+            }
+            if let Some(template) = a.template_id.as_deref().filter(|t| !t.is_empty()) {
+                details.push_str(&format!("\r\n템플릿\t{template}"));
+            }
+            (state_name(&a.state), remaining, guide, details)
         } else {
             (
                 "선택 전",
                 String::new(),
-                "목록에서 요청을 선택하세요.",
+                "위 목록에서 파일이나 폴더를 선택하세요.",
                 "지원번호로 관리자에게 처리 상태를 문의할 수 있습니다.\r\n실행이 승인된 경우 대상과 남은 횟수를 먼저 확인하세요.".into(),
             )
         };
@@ -1094,7 +1097,15 @@ fn inbox_intro(online: bool, empty: bool) -> &'static str {
         (false, true) => "서버 연결 끊김 · 이 PC에 저장된 요청이 없습니다. 연결 후 다시 여세요.",
         (false, false) => "서버 연결 끊김 · 아래는 마지막 저장 상태입니다. 연결 후 다시 여세요.",
         (true, true) => "접수된 결재 요청이 없습니다.",
-        (true, false) => "목록에서 요청을 선택하면 진행 상황과 다음 단계를 볼 수 있습니다.",
+        (true, false) => "요청을 선택해 처리 결과와 다음 단계를 확인하세요.",
+    }
+}
+
+fn inbox_title(online: bool) -> &'static str {
+    if online {
+        "내 결재 요청 현황"
+    } else {
+        "내 결재 요청 · 오프라인 (저장된 상태)"
     }
 }
 
@@ -1104,11 +1115,7 @@ fn approvals() -> Result<()> {
         .context("결재 상태 없음")?;
     let detail = inbox_intro(state.server_online, state.my_approvals.is_empty());
     form(Form::new(
-        if state.server_online {
-            "내 결재 요청 현황"
-        } else {
-            "내 결재 요청 · 오프라인 (저장된 상태)"
-        },
+        inbox_title(state.server_online),
         detail.into(),
         FormKind::Approvals(state.my_approvals),
     ))
@@ -1152,6 +1159,12 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
     }
     if !state.is_null() {
         match message_id {
+            WM_MEASUREITEM if w == LIST as usize && l != 0 => {
+                return unsafe { inbox::measure(l, dpi()) };
+            }
+            WM_DRAWITEM if w == LIST as usize && l != 0 => {
+                return unsafe { inbox::draw(&*state, window, l) };
+            }
             WM_NOTIFY => {
                 return unsafe { style::button_paint(&*state, window, w, l) };
             }
@@ -1161,6 +1174,9 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => unsafe {
                 (*state).contrast.set(style::high_contrast());
                 InvalidateRect(window, null(), 1);
+                if !(*state).list.is_null() {
+                    InvalidateRect((*state).list, null(), 1);
+                }
             },
             WM_SIZE if w != SIZE_MINIMIZED as usize => {
                 unsafe { &*state }.resize(l as i32 & 65535);
@@ -1303,12 +1319,11 @@ impl Form {
             FormKind::Folder(_) => 498,
             FormKind::Consent { justification, .. } => 466 + if justification { ROW } else { 0 },
             FormKind::Approvals(_) if self.empty_inbox() => 302,
-            FormKind::Approvals(_) => 552,
+            FormKind::Approvals(_) => 444 + self.inbox_rows * inbox::ROW_HEIGHT,
         }) - self.compact
     }
 
-    // On short desktops, shrink only the scrollable details pane. The footer,
-    // fields and default cancel button must stay on screen.
+    // On short desktops keep the footer, fields and default cancel button visible.
     fn fit(&mut self) {
         let mut area = RECT::default();
         let mut frame = RECT::default();
@@ -1320,6 +1335,10 @@ impl Form {
             }
         }
         let available = (area.bottom - area.top - (frame.bottom - frame.top)) * 96 / self.scale;
+        // Keep whole rows and leave room to read the selected request on small desktops.
+        while self.inbox_rows > 1 && self.height() + 8 > available {
+            self.inbox_rows -= 1;
+        }
         let limit = match self.kind {
             FormKind::File(_) => 131,
             FormKind::Folder(_) => 52,
@@ -1327,7 +1346,13 @@ impl Form {
             FormKind::Consent { .. } => 148,
             FormKind::Approvals(_) => 105,
         };
-        self.compact = (self.height() + 8 - available).clamp(0, limit);
+        let base = match &self.kind {
+            FormKind::Approvals(items) if !items.is_empty() && items.iter().all(inbox::waiting) => {
+                68
+            }
+            _ => 0,
+        };
+        self.compact = (self.height() + 8 - available).clamp(base, limit);
     }
 
     fn resize(&self, width: i32) {
@@ -1337,6 +1362,7 @@ impl Form {
             self.divider,
             self.status,
             self.list,
+            self.remaining,
             self.reason,
             self.args,
             self.preset,
@@ -1385,6 +1411,8 @@ impl Form {
                         if control == self.reason || control == self.args || control == self.preset
                         {
                             FIELD
+                        } else if control == self.remaining {
+                            158
                         } else {
                             EDGE
                         };
@@ -1409,8 +1437,7 @@ impl Form {
         }
     }
 }
-// Both native controls accept a tab stop in dialog units. No custom painting
-// or inaccessible owner-drawn list is needed for the label/value columns.
+// The native details edit control accepts tab stops in dialog units.
 fn set_columns(control: HWND, message: u32) {
     let stop = 66_i32;
     unsafe {
@@ -1445,6 +1472,16 @@ fn show_form(form: &mut Form) -> Result<HWND> {
         (form as *mut Form).cast(),
     )?;
     unsafe {
+        if form.inbox_rows > 0
+            && (form.list.is_null()
+                || form.output.is_null()
+                || form.submit.is_null()
+                || form.dismiss.is_null()
+                || form.copy_id.is_null())
+        {
+            DestroyWindow(window);
+            bail!("결재 요청 목록을 표시하지 못했습니다. 창을 다시 열어 주세요.");
+        }
         if form.consent.is_some()
             && (form.dismiss.is_null()
                 || form.submit.is_null()
