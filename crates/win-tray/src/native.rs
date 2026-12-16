@@ -55,11 +55,12 @@ const CANCEL: u16 = 102;
 const LIST: u16 = 103;
 const COPY_ID: u16 = 104;
 const WIDTH: i32 = 684;
-const EDGE: i32 = 22;
+const EDGE: i32 = 24;
 const FULL: i32 = WIDTH - 2 * EDGE;
-const FIELD: i32 = 162;
+const FIELD: i32 = 168;
 const ROW: i32 = 40;
-const FOOTER: i32 = 54;
+const FOOTER: i32 = 62;
+const ACTION_HEIGHT: i32 = 42;
 const CONSENT_TIMER: usize = 1;
 const CONSENT_GUIDE: &str = "Enter 또는 Esc를 누르면 취소됩니다.\r\n승인하려면 ‘실행 승인’을 클릭하거나 Tab으로 이동해 Space를 누르세요.";
 
@@ -354,7 +355,14 @@ impl Form {
             )
         };
         unsafe { SendMessageW(child, WM_SETFONT, self.fonts.for_control(id), 1) };
+        if matches!(id, BRAND | STAGE | style::SIGNED | style::CAUTION) && !child.is_null() {
+            style::round_label(child, width, height, self.scale);
+        }
         child
+    }
+
+    fn empty_inbox(&self) -> bool {
+        matches!(&self.kind, FormKind::Approvals(items) if items.is_empty())
     }
 
     fn build(&mut self, window: HWND) {
@@ -386,7 +394,7 @@ impl Form {
             w!("STATIC"),
             "NAL",
             SS_CENTER | SS_CENTERIMAGE,
-            [EDGE, 18, 50, 27],
+            [EDGE, 22, 56, 32],
             BRAND,
         );
         self.add(
@@ -394,7 +402,7 @@ impl Form {
             w!("STATIC"),
             heading,
             SS_CENTERIMAGE | SS_NOPREFIX,
-            [85, 14, WIDTH - 260, 35],
+            [96, 17, WIDTH - 264, 42],
             HEADING,
         );
         let status = match &self.kind {
@@ -412,7 +420,7 @@ impl Form {
                 w!("STATIC"),
                 &text,
                 SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX,
-                [WIDTH - EDGE - 126, 18, 126, 27],
+                [WIDTH - EDGE - 126, 22, 126, 32],
                 id,
             );
         }
@@ -421,12 +429,43 @@ impl Form {
             w!("STATIC"),
             intro,
             SS_NOPREFIX,
-            [EDGE, 56, FULL, 32],
+            [EDGE, 66, FULL, 32],
             INTRO,
         );
-        let mut top = 88;
+        let mut top = 100;
+        if self.empty_inbox() {
+            // Do not display a blank selection, empty detail pane or execution controls.
+            self.output = self.add(
+                window,
+                w!("EDIT"),
+                concat!(
+                    "파일 탐색기에서 대상 항목을 마우스 오른쪽 버튼으로 클릭하세요.\r\n\r\n",
+                    "파일\tNAL - 파일 정보 확인 및 승인 요청\r\n",
+                    "폴더\tNAL - 폴더 권한 요청"
+                ),
+                (ES_MULTILINE | ES_READONLY) as u32,
+                [EDGE, top, FULL, 120],
+                style::EVIDENCE,
+            );
+            set_columns(self.output, EM_SETTABSTOPS);
+            self.inset_details();
+            self.dismiss = self.add(
+                window,
+                w!("BUTTON"),
+                "닫기",
+                WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+                [
+                    WIDTH - EDGE - 112,
+                    self.height() - FOOTER,
+                    112,
+                    ACTION_HEIGHT,
+                ],
+                CANCEL,
+            );
+            return;
+        }
         let height = match &self.kind {
-            FormKind::Folder(_) => 84,
+            FormKind::Folder(_) => 96,
             FormKind::File(_) => 184,
             FormKind::Consent { .. } => 206,
             FormKind::Approvals(items) => {
@@ -520,7 +559,7 @@ impl Form {
                     w!("BUTTON"),
                     "전체 정보 복사",
                     WS_TABSTOP,
-                    [EDGE, self.height() - FOOTER, 124, 36],
+                    [EDGE, self.height() - FOOTER, 132, ACTION_HEIGHT],
                     COPY,
                 );
                 self.action_buttons(window, "결재 요청 제출");
@@ -581,7 +620,7 @@ impl Form {
                     w!("BUTTON"),
                     "지원번호 복사",
                     WS_TABSTOP,
-                    [EDGE, self.height() - FOOTER, 144, 36],
+                    [EDGE, self.height() - FOOTER, 144, ACTION_HEIGHT],
                     COPY_ID,
                 );
                 self.action_buttons(window, "승인된 항목 실행");
@@ -610,7 +649,7 @@ impl Form {
             w!("BUTTON"),
             label,
             WS_TABSTOP | submit_style as u32,
-            [WIDTH - EDGE - 290, top, 168, 36],
+            [WIDTH - EDGE - 290, top, 168, ACTION_HEIGHT],
             SUBMIT,
         );
         self.dismiss = self.add(
@@ -622,7 +661,7 @@ impl Form {
                 "닫기"
             },
             WS_TABSTOP | cancel_style as u32,
-            [WIDTH - EDGE - 112, top, 112, 36],
+            [WIDTH - EDGE - 112, top, 112, ACTION_HEIGHT],
             CANCEL,
         );
     }
@@ -642,7 +681,7 @@ impl Form {
         let mut rect = RECT::default();
         unsafe {
             if GetClientRect(self.output, &mut rect) != 0 {
-                let pad = (10 * self.scale / 96).min(rect.bottom / 8);
+                let pad = (14 * self.scale / 96).min(rect.bottom / 8);
                 rect.left += pad;
                 rect.right -= pad;
                 rect.top += pad;
@@ -774,8 +813,8 @@ impl Form {
             (
                 "선택 전",
                 String::new(),
-                "요청을 선택하면 처리 내용과 지원번호가 표시됩니다.",
-                String::new(),
+                "목록에서 요청을 선택하세요.",
+                "지원번호로 관리자에게 처리 상태를 문의할 수 있습니다.\r\n실행이 승인된 경우 대상과 남은 횟수를 먼저 확인하세요.".into(),
             )
         };
         unsafe {
@@ -1050,17 +1089,20 @@ fn runnable_grant(a: &UserApprovalSummary) -> bool {
     a.state == "approved_grant" && a.remaining_uses > 0 && a.grant_id.is_some()
 }
 
+fn inbox_intro(online: bool, empty: bool) -> &'static str {
+    match (online, empty) {
+        (false, true) => "서버 연결 끊김 · 이 PC에 저장된 요청이 없습니다. 연결 후 다시 여세요.",
+        (false, false) => "서버 연결 끊김 · 아래는 마지막 저장 상태입니다. 연결 후 다시 여세요.",
+        (true, true) => "접수된 결재 요청이 없습니다.",
+        (true, false) => "목록에서 요청을 선택하면 진행 상황과 다음 단계를 볼 수 있습니다.",
+    }
+}
+
 fn approvals() -> Result<()> {
     let state = call(RequestOperation::QueryUserState, String::new())?
         .tray_state
         .context("결재 상태 없음")?;
-    let detail = if !state.server_online {
-        "서버 연결 끊김 · 아래는 마지막 저장 상태입니다. 연결 후 다시 여세요."
-    } else if state.my_approvals.is_empty() {
-        "접수된 결재 요청이 없습니다."
-    } else {
-        "목록에서 요청을 선택하면 진행 상황과 다음 단계를 볼 수 있습니다."
-    };
+    let detail = inbox_intro(state.server_online, state.my_approvals.is_empty());
     form(Form::new(
         if state.server_online {
             "내 결재 요청 현황"
@@ -1110,6 +1152,9 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
     }
     if !state.is_null() {
         match message_id {
+            WM_NOTIFY => {
+                return unsafe { style::button_paint(&*state, window, w, l) };
+            }
             WM_CTLCOLORSTATIC => {
                 return style::colors(w as _, l as HWND, unsafe { (*state).contrast.get() });
             }
@@ -1177,6 +1222,11 @@ extern "system" fn form_proc(window: HWND, message_id: u32, w: WPARAM, l: LPARAM
         match message_id {
             WM_COMMAND => {
                 match w as u16 {
+                    SUBMIT | 1 if form.empty_inbox() => {
+                        if command == 1 {
+                            unsafe { DestroyWindow(window) };
+                        }
+                    }
                     SUBMIT | 1 => {
                         let result = form.busy.run(|| {
                             unsafe {
@@ -1249,10 +1299,11 @@ const FORM_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
 impl Form {
     fn height(&self) -> i32 {
         (match self.kind {
-            FormKind::File(_) => 526,
-            FormKind::Folder(_) => 466,
-            FormKind::Consent { justification, .. } => 442 + if justification { ROW } else { 0 },
-            FormKind::Approvals(_) => 526,
+            FormKind::File(_) => 552,
+            FormKind::Folder(_) => 498,
+            FormKind::Consent { justification, .. } => 466 + if justification { ROW } else { 0 },
+            FormKind::Approvals(_) if self.empty_inbox() => 302,
+            FormKind::Approvals(_) => 552,
         }) - self.compact
     }
 
@@ -1270,9 +1321,11 @@ impl Form {
         }
         let available = (area.bottom - area.top - (frame.bottom - frame.top)) * 96 / self.scale;
         let limit = match self.kind {
-            FormKind::Folder(_) => 40,
-            FormKind::Consent { .. } => 124,
-            _ => 105,
+            FormKind::File(_) => 131,
+            FormKind::Folder(_) => 52,
+            FormKind::Approvals(_) if self.empty_inbox() => 0,
+            FormKind::Consent { .. } => 148,
+            FormKind::Approvals(_) => 105,
         };
         self.compact = (self.height() + 8 - available).clamp(0, limit);
     }
@@ -1303,7 +1356,7 @@ impl Form {
                         control,
                         null_mut(),
                         width - unit(EDGE + 126),
-                        unit(18),
+                        unit(22),
                         0,
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1411,7 +1464,7 @@ fn show_form(form: &mut Form) -> Result<HWND> {
         }
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
-        SetFocus(if form.consent.is_some() {
+        SetFocus(if form.consent.is_some() || form.empty_inbox() {
             form.dismiss
         } else if form.list.is_null() {
             form.output
